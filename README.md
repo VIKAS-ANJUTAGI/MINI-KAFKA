@@ -56,4 +56,16 @@ Use `new PartitionLog(path, indexInterval, maxRecordSize, segmentSize,
 segmentRecordLimit)` to configure rolling. The active segment is the only writable
 segment. Recovery discovers and validates segment ordering, rebuilds missing indexes,
 and preserves the Phase 1 append/read APIs.
+
+## Timestamp index
+
+Timestamped records use a 40-byte version-2 header that stores a signed 64-bit
+timestamp in big-endian form. `append(payload, timestamp)` appends an explicitly
+timestamped record; `append(payload)` uses the current time.
+
+Each segment maintains a persistent sparse timestamp index. Use
+`offsetForTimestamp(timestamp)` to find the earliest offset whose timestamp is
+greater than or equal to the requested timestamp. The constructor
+`PartitionLog(path, indexInterval, maxRecordSize, segmentSize,
+segmentRecordLimit, timestampIndexInterval)` configures the timestamp index interval.
 "# MINI-KAFKA" 

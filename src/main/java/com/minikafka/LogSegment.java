@@ -15,27 +15,60 @@ public final class LogSegment implements AutoCloseable {
     private final Path indexPath;
     private final int indexInterval;
     private final int maxRecordSize;
+    private final int timestampIndexInterval;
+    private final Path timestampIndexPath;
     private RandomAccessFile file;
     private PartitionIndex index;
+    private TimestampIndex timestampIndex;
     private long recordCount;
+    private long lastTimestamp;
     private boolean immutable;
 
     public LogSegment(Path path, long baseOffset, Path indexPath,
-                      int indexInterval, int maxRecordSize) {
+                      int indexInterval, int maxRecordSize,
+                      int timestampIndexInterval) {
         this.path = path;
         this.baseOffset = baseOffset;
         this.indexPath = indexPath;
         this.indexInterval = indexInterval;
         this.maxRecordSize = maxRecordSize;
+        this.timestampIndexInterval = timestampIndexInterval;
+        this.timestampIndexPath = timestampIndexPath(path);
     }
 
     public void open() throws IOException {
         file = new RandomAccessFile(path.toFile(), "rw");
     }
 
-    public void initializeIndex() {
+    public void initializeIndex() throws IOException {
         index = PartitionIndex.loadOrRebuild(
                 path, indexPath, indexInterval, maxRecordSize, baseOffset);
+        timestampIndex = TimestampIndex.loadOrRebuild(
+                path, timestampIndexPath, timestampIndexInterval,
+                maxRecordSize, baseOffset);
+        lastTimestamp = recordCount == 0
+                ? 0
+                : readLastRecordTimestamp();
+    }
+
+    public TimestampIndex timestampIndex() {
+        if (timestampIndex == null) {
+            timestampIndex = TimestampIndex.loadOrRebuild(
+                    path, timestampIndexPath, timestampIndexInterval,
+                    maxRecordSize, baseOffset);
+        }
+        return timestampIndex;
+    }
+
+    public Path timestampIndexPath() {
+        return timestampIndexPath;
+    }
+
+    private static Path timestampIndexPath(Path segmentPath) {
+        String name = segmentPath.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        return segmentPath.resolveSibling(base + ".timestamp.index");
     }
 
     public Path path() {
@@ -60,6 +93,14 @@ public final class LogSegment implements AutoCloseable {
 
     public void incrementRecordCount() {
         recordCount++;
+    }
+
+    public long lastTimestamp() {
+        return lastTimestamp;
+    }
+
+    public void setLastTimestamp(long timestamp) {
+        lastTimestamp = timestamp;
     }
 
     public PartitionIndex index() {
@@ -108,7 +149,7 @@ public final class LogSegment implements AutoCloseable {
         long invalid = 0;
 
         while (position < fileLength) {
-            if (fileLength - position < PartitionLog.RECORD_HEADER_SIZE) {
+            if (fileLength - position < PartitionLog.LEGACY_RECORD_HEADER_SIZE) {
                 if (active) {
                     truncate(position);
                     invalid++;
@@ -121,16 +162,53 @@ public final class LogSegment implements AutoCloseable {
             }
 
             file.seek(position);
-            byte[] header = new byte[PartitionLog.RECORD_HEADER_SIZE];
-            file.readFully(header);
-            ByteBuffer buffer = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
-            int magic = buffer.getInt();
-            int version = buffer.getInt();
-            int totalLength = buffer.getInt();
-            long recordOffset = buffer.getLong();
-            int payloadLength = buffer.getInt();
-            int reserved = buffer.getInt();
-            int checksum = buffer.getInt();
+            byte[] legacyPrefix = new byte[PartitionLog.LEGACY_RECORD_HEADER_SIZE];
+            file.readFully(legacyPrefix);
+            ByteBuffer prefix = ByteBuffer.wrap(legacyPrefix).order(ByteOrder.BIG_ENDIAN);
+            int magic = prefix.getInt();
+            int version = prefix.getInt();
+            int totalLength = prefix.getInt();
+            long recordOffset = prefix.getLong();
+            int payloadLength;
+            int reserved;
+            int checksum;
+            int headerSize;
+            byte[] header;
+            long timestamp = 0;
+
+            if (version == PartitionLog.LEGACY_RECORD_VERSION) {
+                payloadLength = prefix.getInt();
+                reserved = prefix.getInt();
+                checksum = prefix.getInt();
+                headerSize = PartitionLog.LEGACY_RECORD_HEADER_SIZE;
+                header = legacyPrefix;
+            } else if (version == PartitionLog.RECORD_VERSION) {
+                if (fileLength - position < PartitionLog.RECORD_HEADER_SIZE) {
+                    if (active) {
+                        truncate(position);
+                        invalid++;
+                        fileLength = position;
+                        break;
+                    }
+                    throw corruption(position, "incomplete version-2 record header");
+                }
+                file.seek(position);
+                header = new byte[PartitionLog.RECORD_HEADER_SIZE];
+                file.readFully(header);
+                ByteBuffer buffer = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
+                buffer.getInt();
+                buffer.getInt();
+                totalLength = buffer.getInt();
+                recordOffset = buffer.getLong();
+                timestamp = buffer.getLong();
+                payloadLength = buffer.getInt();
+                reserved = buffer.getInt();
+                checksum = buffer.getInt();
+                headerSize = PartitionLog.RECORD_HEADER_SIZE;
+            } else {
+                throw corruption(position,
+                        "unsupported record version " + version);
+            }
 
             if (magic != PartitionLog.MAGIC) {
                 if (active && position + 1 == fileLength) {
@@ -142,15 +220,11 @@ public final class LogSegment implements AutoCloseable {
                 throw corruption(position,
                         "invalid magic 0x" + Integer.toHexString(magic));
             }
-            if (version != PartitionLog.RECORD_VERSION) {
-                throw corruption(position,
-                        "unsupported record version " + version);
-            }
             if (payloadLength < 0
-                    || payloadLength > maxSize - PartitionLog.RECORD_HEADER_SIZE
-                    || totalLength != PartitionLog.RECORD_HEADER_SIZE + payloadLength) {
+                    || payloadLength > maxSize - headerSize
+                    || totalLength != headerSize + payloadLength) {
                 if (active && payloadLength < 0
-                        && position + PartitionLog.RECORD_HEADER_SIZE == fileLength) {
+                        && position + headerSize == fileLength) {
                     truncate(position);
                     invalid++;
                     fileLength = position;
@@ -184,7 +258,7 @@ public final class LogSegment implements AutoCloseable {
             byte[] payload = new byte[payloadLength];
             file.readFully(payload);
             int actual = LogChecksum.crc32c(
-                    header, PartitionLog.RECORD_HEADER_SIZE - 4, payload);
+                    header, headerSize - 4, payload);
             if (actual != checksum) {
                 if (active && recordEnd == fileLength) {
                     truncate(position);
@@ -203,6 +277,12 @@ public final class LogSegment implements AutoCloseable {
         recordCount = validRecords;
         index = PartitionIndex.loadOrRebuild(
                 path, indexPath, indexInterval, maxRecordSize, baseOffset);
+        timestampIndex = TimestampIndex.loadOrRebuild(
+                path, timestampIndexPath, timestampIndexInterval,
+                maxRecordSize, baseOffset);
+        lastTimestamp = validRecords == 0
+                ? 0
+                : readLastRecordTimestamp();
         return new PartitionLog.SegmentRecovery(
                 validRecords, currentOffset, invalid);
     }
@@ -216,18 +296,15 @@ public final class LogSegment implements AutoCloseable {
             if (filePosition >= file.length()) {
                 return Optional.empty();
             }
-            ByteBuffer header = ByteBuffer.allocate(
-                    PartitionLog.RECORD_HEADER_SIZE);
-            file.readFully(header.array());
-            header.order(ByteOrder.BIG_ENDIAN);
-            header.rewind();
-            int magic = header.getInt();
-            int version = header.getInt();
-            int totalLength = header.getInt();
-            long recordOffset = header.getLong();
-            int payloadLength = header.getInt();
-            int reserved = header.getInt();
-            int checksum = header.getInt();
+            ParsedHeader parsed = readHeader(filePosition);
+            int magic = parsed.magic();
+            int version = parsed.version();
+            int totalLength = parsed.totalLength();
+            long recordOffset = parsed.recordOffset();
+            long timestamp = parsed.timestamp();
+            int payloadLength = parsed.payloadLength();
+            int reserved = parsed.reserved();
+            int checksum = parsed.checksum();
             validateHeader(filePosition, magic, version, totalLength,
                     recordOffset, payloadLength, reserved, targetOffset);
 
@@ -237,12 +314,12 @@ public final class LogSegment implements AutoCloseable {
             byte[] payload = new byte[payloadLength];
             file.readFully(payload);
             int actual = LogChecksum.crc32c(
-                    header.array(), PartitionLog.RECORD_HEADER_SIZE - 4, payload);
+                    parsed.headerBytes(), parsed.headerSize() - 4, payload);
             if (actual != checksum) {
                 throw corruption(filePosition, "CRC32C mismatch");
             }
             if (recordOffset == targetOffset) {
-                return Optional.of(new LogRecord(recordOffset, payload));
+                return Optional.of(new LogRecord(recordOffset, timestamp, payload));
             }
             currentOffset = recordOffset + 1;
             if (currentOffset > targetOffset) {
@@ -263,17 +340,15 @@ public final class LogSegment implements AutoCloseable {
             if (filePosition >= file.length()) {
                 break;
             }
-            byte[] headerBytes = new byte[PartitionLog.RECORD_HEADER_SIZE];
-            file.readFully(headerBytes);
-            ByteBuffer header = ByteBuffer.wrap(headerBytes)
-                    .order(ByteOrder.BIG_ENDIAN);
-            int magic = header.getInt();
-            int version = header.getInt();
-            int totalLength = header.getInt();
-            long recordOffset = header.getLong();
-            int payloadLength = header.getInt();
-            int reserved = header.getInt();
-            int checksum = header.getInt();
+            ParsedHeader parsed = readHeader(filePosition);
+            int magic = parsed.magic();
+            int version = parsed.version();
+            int totalLength = parsed.totalLength();
+            long recordOffset = parsed.recordOffset();
+            long timestamp = parsed.timestamp();
+            int payloadLength = parsed.payloadLength();
+            int reserved = parsed.reserved();
+            int checksum = parsed.checksum();
 
             validateHeader(filePosition, magic, version, totalLength,
                     recordOffset, payloadLength, reserved, startOffset);
@@ -283,12 +358,12 @@ public final class LogSegment implements AutoCloseable {
             byte[] payload = new byte[payloadLength];
             file.readFully(payload);
             int actual = LogChecksum.crc32c(
-                    headerBytes, PartitionLog.RECORD_HEADER_SIZE - 4, payload);
+                    parsed.headerBytes(), parsed.headerSize() - 4, payload);
             if (actual != checksum) {
                 throw corruption(filePosition, "CRC32C mismatch");
             }
             if (recordOffset >= startOffset) {
-                result.add(new LogRecord(recordOffset, payload));
+                result.add(new LogRecord(recordOffset, timestamp, payload));
             }
             if (recordOffset >= endOffset - 1) {
                 break;
@@ -308,12 +383,16 @@ public final class LogSegment implements AutoCloseable {
         if (magic != PartitionLog.MAGIC) {
             throw corruption(position, "invalid magic");
         }
-        if (version != PartitionLog.RECORD_VERSION) {
+        if (version != PartitionLog.RECORD_VERSION
+                && version != PartitionLog.LEGACY_RECORD_VERSION) {
             throw corruption(position, "unsupported record version " + version);
         }
+        int headerSize = version == PartitionLog.RECORD_VERSION
+                ? PartitionLog.RECORD_HEADER_SIZE
+                : PartitionLog.LEGACY_RECORD_HEADER_SIZE;
         if (payloadLength < 0
-                || payloadLength > maxRecordSize - PartitionLog.RECORD_HEADER_SIZE
-                || totalLength != PartitionLog.RECORD_HEADER_SIZE + payloadLength) {
+                || payloadLength > maxRecordSize - headerSize
+                || totalLength != headerSize + payloadLength) {
             throw corruption(position, "invalid record length");
         }
         if (reserved != 0) {
@@ -321,8 +400,116 @@ public final class LogSegment implements AutoCloseable {
         }
     }
 
+    private ParsedHeader readHeader(long position) throws IOException {
+        if (file.length() - position < PartitionLog.LEGACY_RECORD_HEADER_SIZE) {
+            throw corruption(position, "incomplete record header");
+        }
+        file.seek(position);
+        byte[] prefixBytes = new byte[PartitionLog.LEGACY_RECORD_HEADER_SIZE];
+        file.readFully(prefixBytes);
+        ByteBuffer prefix = ByteBuffer.wrap(prefixBytes).order(ByteOrder.BIG_ENDIAN);
+        int magic = prefix.getInt();
+        int version = prefix.getInt();
+        int totalLength = prefix.getInt();
+        long recordOffset = prefix.getLong();
+
+        if (magic != PartitionLog.MAGIC) {
+            throw corruption(position, "invalid magic");
+        }
+        if (version == PartitionLog.LEGACY_RECORD_VERSION) {
+            int payloadLength = prefix.getInt();
+            int reserved = prefix.getInt();
+            int checksum = prefix.getInt();
+            file.seek(position + PartitionLog.LEGACY_RECORD_HEADER_SIZE);
+            return new ParsedHeader(
+                    magic, version, totalLength, recordOffset, 0,
+                    payloadLength, reserved, checksum,
+                    prefixBytes, PartitionLog.LEGACY_RECORD_HEADER_SIZE);
+        }
+        if (version == PartitionLog.RECORD_VERSION) {
+            if (file.length() - position < PartitionLog.RECORD_HEADER_SIZE) {
+                throw corruption(position, "incomplete record header");
+            }
+            file.seek(position);
+            byte[] headerBytes = new byte[PartitionLog.RECORD_HEADER_SIZE];
+            file.readFully(headerBytes);
+            ByteBuffer header = ByteBuffer.wrap(headerBytes).order(ByteOrder.BIG_ENDIAN);
+            header.getInt();
+            header.getInt();
+            totalLength = header.getInt();
+            recordOffset = header.getLong();
+            long timestamp = header.getLong();
+            int payloadLength = header.getInt();
+            int reserved = header.getInt();
+            int checksum = header.getInt();
+            return new ParsedHeader(
+                    magic, version, totalLength, recordOffset, timestamp,
+                    payloadLength, reserved, checksum,
+                    headerBytes, PartitionLog.RECORD_HEADER_SIZE);
+        }
+        throw corruption(position, "unsupported record version " + version);
+    }
+
+    private long readLastRecordTimestamp() throws IOException {
+        long position = 0;
+        long timestamp = 0;
+        while (position < file.length()) {
+            ParsedHeader parsed = readHeader(position);
+            timestamp = parsed.timestamp();
+            position = position + parsed.headerSize() + (long) parsed.payloadLength();
+        }
+        return timestamp;
+    }
+
+    private record ParsedHeader(
+            int magic,
+            int version,
+            int totalLength,
+            long recordOffset,
+            long timestamp,
+            int payloadLength,
+            int reserved,
+            int checksum,
+            byte[] headerBytes,
+            int headerSize) {
+    }
+
     public boolean indexRebuilt() {
         return index.wasRebuilt();
+    }
+
+    public java.util.OptionalLong offsetForTimestamp(
+            long timestamp, int maxSize) throws IOException {
+        if (timestampIndex == null || timestampIndex.isEmpty()) {
+            return java.util.OptionalLong.empty();
+        }
+
+        TimestampEntry start = timestampIndex.floor(timestamp);
+        long position = start == null ? 0 : start.position();
+        file.seek(position);
+        while (file.getFilePointer() < file.length()) {
+            long recordPosition = file.getFilePointer();
+            ParsedHeader parsed = readHeader(recordPosition);
+            int payloadLength = parsed.payloadLength();
+            if ((long) payloadLength > file.length() - file.getFilePointer()) {
+                throw corruption(recordPosition, "incomplete payload");
+            }
+            byte[] payload = new byte[payloadLength];
+            file.readFully(payload);
+            int actual = LogChecksum.crc32c(
+                    parsed.headerBytes(), parsed.headerSize() - 4, payload);
+            if (actual != parsed.checksum()) {
+                throw corruption(recordPosition, "CRC32C mismatch");
+            }
+
+            if (parsed.timestamp() >= timestamp) {
+                return java.util.OptionalLong.of(parsed.recordOffset());
+            }
+            if (file.getFilePointer() >= file.length()) {
+                return java.util.OptionalLong.empty();
+            }
+        }
+        return java.util.OptionalLong.empty();
     }
 
     private CorruptedLogException corruption(long position, String reason) {

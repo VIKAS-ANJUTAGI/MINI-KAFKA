@@ -69,6 +69,7 @@ class PartitionLogPhase3Test {
         partial.putInt(PartitionLog.RECORD_VERSION);
         partial.putInt(PartitionLog.RECORD_HEADER_SIZE + 20);
         partial.putLong(2);
+        partial.putLong(2);
         partial.putInt(20);
         partial.putInt(0);
         partial.putInt(0);
@@ -92,7 +93,7 @@ class PartitionLogPhase3Test {
         }
 
         byte[] disk = Files.readAllBytes(log);
-        disk[28] ^= 1;
+        disk[36] ^= 1;
         long originalSize = disk.length;
         Files.write(log, disk);
 
@@ -112,7 +113,7 @@ class PartitionLogPhase3Test {
         }
 
         byte[] disk = Files.readAllBytes(log);
-        disk[28] ^= 1;
+        disk[36] ^= 1;
         Files.write(log, disk);
 
         try (PartitionLog partition = new PartitionLog(log)) {

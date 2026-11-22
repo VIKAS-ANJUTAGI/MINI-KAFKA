@@ -14,10 +14,13 @@ import java.util.Optional;
 import java.util.stream.Stream;
 
 public final class PartitionLog implements AutoCloseable {
-    public static final int RECORD_HEADER_SIZE = 32;
+    public static final int RECORD_HEADER_SIZE = 40;
+    public static final int LEGACY_RECORD_HEADER_SIZE = 32;
     public static final int MAGIC = 0x4D4B5231;
-    public static final int RECORD_VERSION = 1;
+    public static final int LEGACY_RECORD_VERSION = 1;
+    public static final int RECORD_VERSION = 2;
     public static final int DEFAULT_INDEX_INTERVAL = 100;
+    public static final int DEFAULT_TIMESTAMP_INDEX_INTERVAL = 100;
     public static final int DEFAULT_MAX_RECORD_SIZE = 1024 * 1024;
     public static final long DEFAULT_SEGMENT_SIZE = 1024 * 1024 * 1024L;
     public static final long DEFAULT_SEGMENT_RECORD_LIMIT = Long.MAX_VALUE;
@@ -32,27 +35,38 @@ public final class PartitionLog implements AutoCloseable {
     private final int maxRecordSize;
     private final long segmentSize;
     private final long segmentRecordLimit;
+    private final int timestampIndexInterval;
     private final List<LogSegment> segments = new ArrayList<>();
     private long nextOffset;
     private RecoveryStats lastRecovery;
 
     public PartitionLog(Path logPath) {
         this(logPath, DEFAULT_INDEX_INTERVAL, DEFAULT_MAX_RECORD_SIZE,
-                DEFAULT_SEGMENT_SIZE, DEFAULT_SEGMENT_RECORD_LIMIT);
+                DEFAULT_SEGMENT_SIZE, DEFAULT_SEGMENT_RECORD_LIMIT,
+                DEFAULT_TIMESTAMP_INDEX_INTERVAL);
     }
 
     public PartitionLog(Path logPath, int indexInterval) {
         this(logPath, indexInterval, DEFAULT_MAX_RECORD_SIZE,
-                DEFAULT_SEGMENT_SIZE, DEFAULT_SEGMENT_RECORD_LIMIT);
+                DEFAULT_SEGMENT_SIZE, DEFAULT_SEGMENT_RECORD_LIMIT,
+                DEFAULT_TIMESTAMP_INDEX_INTERVAL);
     }
 
     public PartitionLog(Path logPath, int indexInterval, int maxRecordSize) {
         this(logPath, indexInterval, maxRecordSize,
-                DEFAULT_SEGMENT_SIZE, DEFAULT_SEGMENT_RECORD_LIMIT);
+                DEFAULT_SEGMENT_SIZE, DEFAULT_SEGMENT_RECORD_LIMIT,
+                DEFAULT_TIMESTAMP_INDEX_INTERVAL);
     }
 
     public PartitionLog(Path logPath, int indexInterval, int maxRecordSize,
                         long segmentSize, long segmentRecordLimit) {
+        this(logPath, indexInterval, maxRecordSize, segmentSize,
+                segmentRecordLimit, DEFAULT_TIMESTAMP_INDEX_INTERVAL);
+    }
+
+    public PartitionLog(Path logPath, int indexInterval, int maxRecordSize,
+                        long segmentSize, long segmentRecordLimit,
+                        int timestampIndexInterval) {
         if (logPath == null) {
             throw new IllegalArgumentException("logPath must not be null");
         }
@@ -77,6 +91,10 @@ public final class PartitionLog implements AutoCloseable {
             throw new IllegalArgumentException(
                     "segmentSize and segmentRecordLimit must be positive");
         }
+        if (timestampIndexInterval <= 0) {
+            throw new IllegalArgumentException(
+                    "timestampIndexInterval must be positive");
+        }
 
         this.logPath = logPath;
         this.indexPath = deriveIndexPath(logPath);
@@ -84,6 +102,7 @@ public final class PartitionLog implements AutoCloseable {
         this.maxRecordSize = maxRecordSize;
         this.segmentSize = segmentSize;
         this.segmentRecordLimit = segmentRecordLimit;
+        this.timestampIndexInterval = timestampIndexInterval;
 
         try {
             Path parent = logPath.toAbsolutePath().getParent();
@@ -101,15 +120,40 @@ public final class PartitionLog implements AutoCloseable {
     }
 
     public long append(byte[] payload) {
+        validatePayload(payload);
+        synchronized (lock) {
+            ensureOpen();
+            LogSegment active = segments.get(segments.size() - 1);
+            long timestamp = Math.max(
+                    System.currentTimeMillis(), active.lastTimestamp());
+            return appendPayload(payload, timestamp);
+        }
+    }
+
+    public long append(byte[] payload, long timestamp) {
+        validatePayload(payload);
+        synchronized (lock) {
+            ensureOpen();
+            LogSegment active = segments.get(segments.size() - 1);
+            if (timestamp < active.lastTimestamp()) {
+                throw new IllegalArgumentException(
+                        "timestamp must be greater than or equal to "
+                                + active.lastTimestamp());
+            }
+            return appendPayload(payload, timestamp);
+        }
+    }
+
+    private void validatePayload(byte[] payload) {
         if (payload == null) {
             throw new IllegalArgumentException("payload must not be null");
         }
         if (payload.length > maxRecordSize - RECORD_HEADER_SIZE) {
             throw new IllegalArgumentException("payload exceeds configured maximum record size");
         }
+    }
 
-        synchronized (lock) {
-            ensureOpen();
+    private long appendPayload(byte[] payload, long timestamp) {
             LogSegment active = segments.get(segments.size() - 1);
             if (shouldRoll(active)) {
                 active.setImmutable();
@@ -120,18 +164,36 @@ public final class PartitionLog implements AutoCloseable {
             long offset = nextOffset;
             long originalLength = active.fileLength();
             try {
-                byte[] encoded = encode(offset, payload);
+                if (timestamp < active.lastTimestamp()) {
+                    throw new IllegalArgumentException(
+                            "timestamp must be greater than or equal to "
+                                    + active.lastTimestamp());
+                }
+                byte[] encoded = encode(offset, timestamp, payload);
                 active.append(encoded);
                 active.sync();
 
                 nextOffset++;
                 active.incrementRecordCount();
+                active.setLastTimestamp(timestamp);
                 try {
                     active.index().appendEntryIfNeeded(offset, originalLength);
                 } catch (RuntimeException indexFailure) {
                     throw new LogIOException(
                             "Log record appended at offset " + offset
                                     + " but sparse index update failed; restart may rebuild it",
+                            indexFailure);
+                }
+                try {
+                    active.timestampIndex().appendEntryIfNeeded(
+                            active.recordCount() - 1,
+                            timestamp,
+                            offset,
+                            originalLength);
+                } catch (RuntimeException indexFailure) {
+                    throw new LogIOException(
+                            "Log record appended at offset " + offset
+                                    + " but timestamp index update failed; restart may rebuild it",
                             indexFailure);
                 }
 
@@ -151,7 +213,6 @@ public final class PartitionLog implements AutoCloseable {
                 }
                 throw new LogIOException("Unable to append record at offset " + offset, e);
             }
-        }
     }
 
     public Optional<LogRecord> read(long offset) {
@@ -179,6 +240,7 @@ public final class PartitionLog implements AutoCloseable {
         if (maxCount < 0) {
             throw new IllegalArgumentException("maxCount must be non-negative");
         }
+
         if (maxCount == 0) {
             return List.of();
         }
@@ -214,6 +276,37 @@ public final class PartitionLog implements AutoCloseable {
         }
     }
 
+    public java.util.OptionalLong offsetForTimestamp(long timestamp) {
+        synchronized (lock) {
+            ensureOpen();
+            if (nextOffset == 0) {
+                return java.util.OptionalLong.empty();
+            }
+
+            long earliest = -1;
+            try {
+                for (LogSegment segment : segments) {
+                    java.util.OptionalLong result =
+                            segment.offsetForTimestamp(timestamp, maxRecordSize);
+                    if (result.isPresent()) {
+                        long offset = result.getAsLong();
+                        if (earliest < 0 || offset < earliest) {
+                            earliest = offset;
+                        }
+                    }
+                }
+            } catch (CorruptedLogException e) {
+                throw e;
+            } catch (IOException e) {
+                throw new LogIOException(
+                        "Unable to find offset for timestamp " + timestamp, e);
+            }
+            return earliest < 0
+                    ? java.util.OptionalLong.empty()
+                    : java.util.OptionalLong.of(earliest);
+        }
+    }
+
     public long nextOffset() {
         synchronized (lock) {
             ensureOpen();
@@ -227,6 +320,10 @@ public final class PartitionLog implements AutoCloseable {
 
     public int indexInterval() {
         return indexInterval;
+    }
+
+    public int timestampIndexInterval() {
+        return timestampIndexInterval;
     }
 
     public int maxRecordSize() {
@@ -464,7 +561,7 @@ public final class PartitionLog implements AutoCloseable {
     private LogSegment openSegment(Path path, long baseOffset) throws IOException {
         LogSegment segment = new LogSegment(
                 path, baseOffset, indexPathForSegment(path),
-                indexInterval, maxRecordSize);
+                indexInterval, maxRecordSize, timestampIndexInterval);
         segment.open();
         return segment;
     }
@@ -507,13 +604,14 @@ public final class PartitionLog implements AutoCloseable {
         return selected;
     }
 
-    private byte[] encode(long offset, byte[] payload) {
+    private byte[] encode(long offset, long timestamp, byte[] payload) {
         int totalLength = RECORD_HEADER_SIZE + payload.length;
         ByteBuffer buffer = ByteBuffer.allocate(totalLength).order(ByteOrder.BIG_ENDIAN);
         buffer.putInt(MAGIC);
         buffer.putInt(RECORD_VERSION);
         buffer.putInt(totalLength);
         buffer.putLong(offset);
+        buffer.putLong(timestamp);
         buffer.putInt(payload.length);
         buffer.putInt(0);
         buffer.putInt(0);
@@ -523,7 +621,7 @@ public final class PartitionLog implements AutoCloseable {
                 headerWithoutChecksum.length);
         int checksum = LogChecksum.crc32c(
                 headerWithoutChecksum, headerWithoutChecksum.length, payload);
-        buffer.putInt(28, checksum);
+        buffer.putInt(RECORD_HEADER_SIZE - 4, checksum);
         return buffer.array();
     }
 

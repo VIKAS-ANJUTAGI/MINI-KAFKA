@@ -102,6 +102,7 @@ class PartitionLogTest {
                 .putInt(PartitionLog.RECORD_VERSION)
                 .putInt(PartitionLog.RECORD_HEADER_SIZE + 20)
                 .putLong(1)
+                .putLong(1)
                 .putInt(20)
                 .putInt(0)
                 .putInt(0)
@@ -140,6 +141,7 @@ class PartitionLogTest {
         buffer.putInt(PartitionLog.MAGIC);
         buffer.putInt(PartitionLog.RECORD_VERSION);
         buffer.putInt(28);
+        buffer.putLong(0);
         buffer.putLong(0);
         buffer.putInt(-1);
         buffer.putInt(0);
