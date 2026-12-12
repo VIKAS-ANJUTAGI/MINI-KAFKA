@@ -82,28 +82,17 @@ public final class TimestampIndex {
         if (entries.isEmpty()) {
             return null;
         }
-        int exact = firstTimestampGreaterOrEqual(timestamp);
-        if (exact >= 0 && entries.get(exact).timestamp() == timestamp) {
-            return entries.get(exact);
+        int first = firstTimestampGreaterOrEqual(timestamp);
+        if (first < entries.size() && entries.get(first).timestamp() == timestamp) {
+            return entries.get(first);
         }
+        return entries.get(Math.max(0, first - 1));
+    }
 
-        int low = 0;
-        int high = entries.size() - 1;
-        int result = -1;
-        while (low <= high) {
-            int middle = (low + high) >>> 1;
-            long entryTimestamp = entries.get(middle).timestamp();
-            if (entryTimestamp <= timestamp) {
-                result = middle;
-                low = middle + 1;
-            } else {
-                high = middle - 1;
-            }
-        }
-        if (result < 0) {
-            return entries.get(0);
-        }
-        return entries.get(result);
+    long scanStartPosition(long timestamp) {
+        // An equal sample can lie in the middle of a run of duplicates.
+        int first = firstTimestampGreaterOrEqual(timestamp);
+        return first == 0 ? 0 : entries.get(first - 1).position();
     }
 
     public void appendEntryIfNeeded(long recordIndex, long timestamp,
@@ -127,19 +116,16 @@ public final class TimestampIndex {
 
     private int firstTimestampGreaterOrEqual(long timestamp) {
         int low = 0;
-        int high = entries.size() - 1;
-        int result = -1;
-        while (low <= high) {
+        int high = entries.size();
+        while (low < high) {
             int middle = (low + high) >>> 1;
-            long entryTimestamp = entries.get(middle).timestamp();
-            if (entryTimestamp >= timestamp) {
-                result = middle;
-                high = middle - 1;
+            if (entries.get(middle).timestamp() >= timestamp) {
+                high = middle;
             } else {
                 low = middle + 1;
             }
         }
-        return result;
+        return low;
     }
 
     private static List<TimestampEntry> scanSegment(

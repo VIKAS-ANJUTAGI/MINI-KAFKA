@@ -48,11 +48,13 @@ class PartitionLogPhase3Test {
     @Test
     void partialHeaderAndPayloadTailsAreTruncated() throws IOException {
         Path log = tempDir.resolve("tails.log");
+        Path segment;
         try (PartitionLog partition = new PartitionLog(log)) {
+            segment = partition.segmentFiles().getFirst();
             partition.append(bytes("valid"));
         }
 
-        try (FileOutputStream out = new FileOutputStream(log.toFile(), true)) {
+        try (FileOutputStream out = new FileOutputStream(segment.toFile(), true)) {
             out.write(new byte[]{1, 2, 3, 4, 5});
         }
         try (PartitionLog partition = new PartitionLog(log)) {
@@ -74,7 +76,7 @@ class PartitionLogPhase3Test {
         partial.putInt(0);
         partial.putInt(0);
         partial.put(bytes("abc"));
-        try (FileOutputStream out = new FileOutputStream(log.toFile(), true)) {
+        try (FileOutputStream out = new FileOutputStream(segment.toFile(), true)) {
             out.write(partial.array());
         }
 
@@ -87,58 +89,64 @@ class PartitionLogPhase3Test {
     @Test
     void checksumMismatchInMiddleIsReportedAndPreservesFile() throws IOException {
         Path log = tempDir.resolve("middle.log");
+        Path segment;
         try (PartitionLog partition = new PartitionLog(log)) {
+            segment = partition.segmentFiles().getFirst();
             partition.append(bytes("first"));
             partition.append(bytes("second"));
         }
 
-        byte[] disk = Files.readAllBytes(log);
+        byte[] disk = Files.readAllBytes(segment);
         disk[36] ^= 1;
         long originalSize = disk.length;
-        Files.write(log, disk);
+        Files.write(segment, disk);
 
         CorruptedLogException error = assertThrows(
                 CorruptedLogException.class,
                 () -> new PartitionLog(log));
         assertTrue(error.getMessage().contains("byte 0"));
         assertTrue(error.getMessage().contains("CRC32C mismatch"));
-        assertEquals(originalSize, Files.size(log));
+        assertEquals(originalSize, Files.size(segment));
     }
 
     @Test
     void corruptedFinalChecksumIsTruncatedSafely() throws IOException {
         Path log = tempDir.resolve("final-checksum.log");
+        Path segment;
         try (PartitionLog partition = new PartitionLog(log)) {
+            segment = partition.segmentFiles().getFirst();
             partition.append(bytes("only"));
         }
 
-        byte[] disk = Files.readAllBytes(log);
+        byte[] disk = Files.readAllBytes(segment);
         disk[36] ^= 1;
-        Files.write(log, disk);
+        Files.write(segment, disk);
 
         try (PartitionLog partition = new PartitionLog(log)) {
             assertEquals(0, partition.nextOffset());
-            assertEquals(0, Files.size(log));
+            assertEquals(0, Files.size(segment));
         }
     }
 
     @Test
     void invalidHeaderInMiddleIsReported() throws IOException {
         Path log = tempDir.resolve("bad-version.log");
+        Path segment;
         try (PartitionLog partition = new PartitionLog(log)) {
+            segment = partition.segmentFiles().getFirst();
             partition.append(bytes("first"));
             partition.append(bytes("second"));
         }
 
-        byte[] disk = Files.readAllBytes(log);
+        byte[] disk = Files.readAllBytes(segment);
         disk[4] = 99;
         disk[5] = 0;
         disk[6] = 0;
         disk[7] = 0;
-        Files.write(log, disk);
+        Files.write(segment, disk);
 
         assertThrows(CorruptedLogException.class, () -> new PartitionLog(log));
-        assertTrue(Files.size(log) > 0);
+        assertTrue(Files.size(segment) > 0);
     }
 
     @Test

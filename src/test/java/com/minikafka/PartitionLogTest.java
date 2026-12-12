@@ -93,7 +93,9 @@ class PartitionLogTest {
     @Test
     void incompleteRecordAtRestartIsTruncated() throws IOException {
         Path log = tempDir.resolve("partition.log");
+        Path segment;
         try (PartitionLog partition = new PartitionLog(log)) {
+            segment = partition.segmentFiles().getFirst();
             partition.append(bytes("complete"));
         }
         byte[] partial = ByteBuffer.allocate(PartitionLog.RECORD_HEADER_SIZE + 5)
@@ -108,7 +110,7 @@ class PartitionLogTest {
                 .putInt(0)
                 .put(bytes("short"))
                 .array();
-        try (java.io.FileOutputStream out = new java.io.FileOutputStream(log.toFile(), true)) {
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(segment.toFile(), true)) {
             out.write(partial);
         }
 
@@ -121,10 +123,12 @@ class PartitionLogTest {
     @Test
     void incompleteHeaderAtRestartIsTruncated() throws IOException {
         Path log = tempDir.resolve("partition.log");
+        Path segment;
         try (PartitionLog partition = new PartitionLog(log)) {
+            segment = partition.segmentFiles().getFirst();
             partition.append(bytes("complete"));
         }
-        try (java.io.FileOutputStream out = new java.io.FileOutputStream(log.toFile(), true)) {
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(segment.toFile(), true)) {
             out.write(new byte[]{1, 2});
         }
 
@@ -136,6 +140,10 @@ class PartitionLogTest {
     @Test
     void negativeLengthIsReportedAsCorruption() throws IOException {
         Path log = tempDir.resolve("partition.log");
+        Path segment;
+        try (PartitionLog partition = new PartitionLog(log)) {
+            segment = partition.segmentFiles().getFirst();
+        }
         ByteBuffer buffer = ByteBuffer.allocate(PartitionLog.RECORD_HEADER_SIZE)
                 .order(ByteOrder.BIG_ENDIAN);
         buffer.putInt(PartitionLog.MAGIC);
@@ -146,24 +154,26 @@ class PartitionLogTest {
         buffer.putInt(-1);
         buffer.putInt(0);
         buffer.putInt(0);
-        Files.write(log, buffer.array());
+        Files.write(segment, buffer.array());
 
         try (PartitionLog partition = new PartitionLog(log)) {
             assertEquals(0, partition.nextOffset());
-            assertEquals(0, Files.size(log));
+            assertEquals(0, Files.size(segment));
         }
     }
 
     @Test
     void corruptReadIsReportedIfLogIsChangedExternally() throws IOException {
         Path log = tempDir.resolve("partition.log");
+        Path segment;
         try (PartitionLog partition = new PartitionLog(log)) {
+            segment = partition.segmentFiles().getFirst();
             partition.append(bytes("one"));
             partition.append(bytes("two"));
         }
-        byte[] disk = Files.readAllBytes(log);
+        byte[] disk = Files.readAllBytes(segment);
         disk[0] = 0;
-        Files.write(log, disk);
+        Files.write(segment, disk);
 
         try (PartitionLog partition = new PartitionLog(log)) {
             throw new AssertionError("Restart should reject the corrupted log");

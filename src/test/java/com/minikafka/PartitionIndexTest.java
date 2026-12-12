@@ -76,7 +76,7 @@ class PartitionIndexTest {
             }
         }
 
-        Files.delete(tempDir.resolve("partition.index"));
+        Files.delete(tempDir.resolve("partition-00000000000000000000.index"));
 
         try (PartitionLog partition = new PartitionLog(log, 100)) {
             assertEquals(205, partition.nextOffset());
@@ -98,7 +98,7 @@ class PartitionIndexTest {
             }
         }
 
-        Path index = tempDir.resolve("partition.index");
+        Path index = tempDir.resolve("partition-00000000000000000000.index");
         Files.write(index, new byte[]{1, 2, 3});
         try (PartitionLog partition = new PartitionLog(log, 5)) {
             assertArrayEquals(bytes("v11"), partition.read(11).orElseThrow().payload());
@@ -121,7 +121,7 @@ class PartitionIndexTest {
             }
         }
 
-        Path index = tempDir.resolve("partition.index");
+        Path index = tempDir.resolve("partition-00000000000000000000.index");
         Files.write(index, ByteBuffer.allocate(PartitionIndex.HEADER_SIZE)
                 .order(ByteOrder.BIG_ENDIAN)
                 .putInt(PartitionIndex.MAGIC)
@@ -143,8 +143,9 @@ class PartitionIndexTest {
         Files.write(log, new byte[]{});
         Files.deleteIfExists(index);
         try (PartitionLog partition = new PartitionLog(log, 4)) {
-            assertEquals(0, partition.nextOffset());
-            assertTrue(partition.indexEntries().isEmpty());
+            assertEquals(9, partition.nextOffset());
+            assertEquals(3, partition.indexEntries().size());
+            assertArrayEquals(bytes("v8"), partition.read(8).orElseThrow().payload());
         }
     }
 
@@ -162,7 +163,7 @@ class PartitionIndexTest {
         header.putInt(999);
         header.putInt(10);
         header.putLong(0);
-        Files.write(tempDir.resolve("partition.index"), header.array());
+        Files.write(tempDir.resolve("partition-00000000000000000000.index"), header.array());
 
         try (PartitionLog partition = new PartitionLog(log, 10)) {
             assertArrayEquals(bytes("two"), partition.read(1).orElseThrow().payload());
@@ -173,7 +174,7 @@ class PartitionIndexTest {
     @Test
     void indexPathDirectoryProducesIndexIOException() throws IOException {
         Path log = tempDir.resolve("partition.log");
-        Files.createDirectory(tempDir.resolve("partition.index"));
+        Files.createDirectory(tempDir.resolve("partition-00000000000000000000.index"));
 
         assertThrows(LogIOException.class, () -> new PartitionLog(log, 10));
     }
@@ -187,7 +188,7 @@ class PartitionIndexTest {
     private static long recordPosition(PartitionLog partition, long targetOffset) {
         try (java.io.RandomAccessFile log =
                      new java.io.RandomAccessFile(
-                             tempLogPath(partition).toFile(), "r")) {
+                             partition.segmentFiles().getFirst().toFile(), "r")) {
             long position = 0;
             for (long offset = 0; offset < targetOffset; offset++) {
                 log.seek(position);
@@ -200,13 +201,6 @@ class PartitionIndexTest {
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
-    }
-
-    private static Path tempLogPath(PartitionLog partition) {
-        Path index = partition.indexPath();
-        String name = index.getFileName().toString();
-        String base = name.substring(0, name.lastIndexOf('.'));
-        return index.resolveSibling(base + ".log");
     }
 
     private static byte[] bytes(String value) {

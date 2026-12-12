@@ -1,16 +1,16 @@
 package com.minikafka;
 
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.stream.Stream;
 
 public final class PartitionLog implements AutoCloseable {
@@ -38,6 +38,7 @@ public final class PartitionLog implements AutoCloseable {
     private final int timestampIndexInterval;
     private final List<LogSegment> segments = new ArrayList<>();
     private long nextOffset;
+    private long maxTimestamp;
     private RecoveryStats lastRecovery;
 
     public PartitionLog(Path logPath) {
@@ -70,16 +71,9 @@ public final class PartitionLog implements AutoCloseable {
         if (logPath == null) {
             throw new IllegalArgumentException("logPath must not be null");
         }
-        if (Files.exists(logPath) && Files.isDirectory(logPath)) {
+        if (logPath.getFileName() == null) {
             throw new LogIOException(
-                    "Partition log path is a directory: " + logPath, null);
-        }
-        if (Files.exists(deriveIndexPath(logPath))
-                && Files.isDirectory(deriveIndexPath(logPath))) {
-            throw new LogIOException(
-                    "Partition index path is a directory: "
-                            + deriveIndexPath(logPath),
-                    null);
+                    "Partition log path must include a file name: " + logPath, null);
         }
         if (indexInterval <= 0) {
             throw new IllegalArgumentException("indexInterval must be positive");
@@ -97,7 +91,6 @@ public final class PartitionLog implements AutoCloseable {
         }
 
         this.logPath = logPath;
-        this.indexPath = deriveIndexPath(logPath);
         this.indexInterval = indexInterval;
         this.maxRecordSize = maxRecordSize;
         this.segmentSize = segmentSize;
@@ -110,6 +103,7 @@ public final class PartitionLog implements AutoCloseable {
                 Files.createDirectories(parent);
             }
             recover();
+            this.indexPath = segments.getFirst().index().indexPath();
         } catch (CorruptedLogException | LogIOException e) {
             closeSegments();
             throw e;
@@ -123,9 +117,7 @@ public final class PartitionLog implements AutoCloseable {
         validatePayload(payload);
         synchronized (lock) {
             ensureOpen();
-            LogSegment active = segments.get(segments.size() - 1);
-            long timestamp = Math.max(
-                    System.currentTimeMillis(), active.lastTimestamp());
+            long timestamp = Math.max(System.currentTimeMillis(), maxTimestamp);
             return appendPayload(payload, timestamp);
         }
     }
@@ -134,11 +126,9 @@ public final class PartitionLog implements AutoCloseable {
         validatePayload(payload);
         synchronized (lock) {
             ensureOpen();
-            LogSegment active = segments.get(segments.size() - 1);
-            if (timestamp < active.lastTimestamp()) {
+            if (timestamp < maxTimestamp) {
                 throw new IllegalArgumentException(
-                        "timestamp must be greater than or equal to "
-                                + active.lastTimestamp());
+                        "timestamp must be greater than or equal to " + maxTimestamp);
             }
             return appendPayload(payload, timestamp);
         }
@@ -164,16 +154,12 @@ public final class PartitionLog implements AutoCloseable {
             long offset = nextOffset;
             long originalLength = active.fileLength();
             try {
-                if (timestamp < active.lastTimestamp()) {
-                    throw new IllegalArgumentException(
-                            "timestamp must be greater than or equal to "
-                                    + active.lastTimestamp());
-                }
                 byte[] encoded = encode(offset, timestamp, payload);
                 active.append(encoded);
                 active.sync();
 
                 nextOffset++;
+                maxTimestamp = timestamp;
                 active.incrementRecordCount();
                 active.setLastTimestamp(timestamp);
                 try {
@@ -197,7 +183,6 @@ public final class PartitionLog implements AutoCloseable {
                             indexFailure);
                 }
 
-                mirrorLegacyLog();
                 if (shouldRoll(active)) {
                     active.setImmutable();
                     segments.add(createSegment(nextOffset));
@@ -252,8 +237,8 @@ public final class PartitionLog implements AutoCloseable {
             }
 
             try {
-                List<LogRecord> result = new ArrayList<>(maxCount);
-                long end = Math.min(nextOffset, offset + (long) maxCount);
+                List<LogRecord> result = new ArrayList<>();
+                long end = offset + Math.min(nextOffset - offset, maxCount);
                 long current = offset;
                 while (current < end) {
                     LogSegment segment = segmentForOffset(current);
@@ -276,34 +261,22 @@ public final class PartitionLog implements AutoCloseable {
         }
     }
 
-    public java.util.OptionalLong offsetForTimestamp(long timestamp) {
+    public OptionalLong offsetForTimestamp(long timestamp) {
         synchronized (lock) {
             ensureOpen();
-            if (nextOffset == 0) {
-                return java.util.OptionalLong.empty();
-            }
-
-            long earliest = -1;
             try {
+                // Offset order also works for older histories with decreasing segment boundaries.
                 for (LogSegment segment : segments) {
-                    java.util.OptionalLong result =
-                            segment.offsetForTimestamp(timestamp, maxRecordSize);
-                    if (result.isPresent()) {
-                        long offset = result.getAsLong();
-                        if (earliest < 0 || offset < earliest) {
-                            earliest = offset;
-                        }
+                    OptionalLong match = segment.offsetForTimestamp(timestamp, maxRecordSize);
+                    if (match.isPresent()) {
+                        return match;
                     }
                 }
-            } catch (CorruptedLogException e) {
-                throw e;
+                return OptionalLong.empty();
             } catch (IOException e) {
                 throw new LogIOException(
                         "Unable to find offset for timestamp " + timestamp, e);
             }
-            return earliest < 0
-                    ? java.util.OptionalLong.empty()
-                    : java.util.OptionalLong.of(earliest);
         }
     }
 
@@ -383,10 +356,10 @@ public final class PartitionLog implements AutoCloseable {
 
     private void recover() throws IOException {
         long started = System.nanoTime();
-        migrateLegacyLog();
-        reconcileLegacySnapshot();
-
         List<Path> discovered = discoverSegments();
+        if (discovered.isEmpty() && !Files.notExists(logPath)) {
+            discovered = List.of(migrateLegacyLog());
+        }
         long validRecords = 0;
         long invalidTails = 0;
         boolean indexRebuilt = false;
@@ -394,6 +367,9 @@ public final class PartitionLog implements AutoCloseable {
         long recoveredOffset = 0;
 
         for (Path segmentPath : discovered) {
+            if (!Files.isRegularFile(segmentPath)) {
+                throw new IOException("Cannot read numbered segment " + segmentPath);
+            }
             long base = parseSegmentBase(segmentPath);
             if (base != expectedBase) {
                 throw new CorruptedLogException(
@@ -408,13 +384,10 @@ public final class PartitionLog implements AutoCloseable {
                 recovery = segment.recover(
                         recoveredOffset, active, maxRecordSize);
             } catch (RuntimeException | IOException e) {
-                try {
-                    segment.close();
-                } catch (IOException closeFailure) {
-                    e.addSuppressed(closeFailure);
-                }
+                closeAfterFailure(segment, e);
                 throw e;
             }
+            maxTimestamp = Math.max(maxTimestamp, segment.lastTimestamp());
             validRecords += recovery.validRecords();
             invalidTails += recovery.invalidOrIncomplete();
             recoveredOffset = recovery.nextOffset();
@@ -428,9 +401,6 @@ public final class PartitionLog implements AutoCloseable {
         if (segments.isEmpty()) {
             LogSegment active = createSegment(0);
             segments.add(active);
-        } else {
-            LogSegment last = segments.get(segments.size() - 1);
-            last.setActive();
         }
 
         nextOffset = recoveredOffset;
@@ -439,61 +409,30 @@ public final class PartitionLog implements AutoCloseable {
                 nextOffset == 0 ? -1 : nextOffset - 1,
                 invalidTails,
                 System.nanoTime() - started, indexRebuilt);
-        mirrorLegacyLog();
     }
 
-    private void migrateLegacyLog() throws IOException {
-        Path legacy = logPath.toAbsolutePath();
-        if (!Files.exists(legacy) || !Files.isRegularFile(legacy)) {
-            return;
+    private Path migrateLegacyLog() throws IOException {
+        if (!Files.isRegularFile(logPath)) {
+            throw new IOException("Cannot read legacy partition file " + logPath);
         }
-
-        List<Path> segmentsExisting = discoverSegments();
-        if (!segmentsExisting.isEmpty()) {
-            return;
-        }
-
-        Path segment = segmentPath(0);
-        Files.copy(legacy, segment, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-    }
-
-    private void reconcileLegacySnapshot() throws IOException {
-        List<Path> segmentsExisting = discoverSegments();
-        if (segmentsExisting.isEmpty()) {
-            return;
-        }
-
-        Path legacy = logPath.toAbsolutePath();
-        if (Files.exists(legacy) && Files.isRegularFile(legacy)) {
-            Path segment0 = segmentPath(0);
-            if (Files.exists(segment0)
-                    && !Arrays.equals(
-                            Files.readAllBytes(legacy),
-                            Files.readAllBytes(segment0))) {
-                Files.copy(legacy, segment0,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                for (Path other : segmentsExisting) {
-                    if (!other.equals(segment0)) {
-                        Files.deleteIfExists(other);
-                        String name = other.getFileName().toString();
-                        int dot = name.lastIndexOf('.');
-                        if (dot > 0) {
-                            Files.deleteIfExists(
-                                    other.resolveSibling(name.substring(0, dot) + ".index"));
-                        }
-                    }
-                }
-                Files.deleteIfExists(indexPathForSegment(segment0));
+        Path destination = segmentPath(0);
+        Path staged = Files.createTempFile(destination.getParent(),
+                destination.getFileName() + ".", ".migrating");
+        try {
+            Files.copy(logPath, staged, StandardCopyOption.REPLACE_EXISTING);
+            try (LogSegment candidate = openSegment(staged, 0)) {
+                candidate.scanRecords(0, false, maxRecordSize);
+                candidate.sync();
             }
-        }
-
-        if (Files.exists(indexPath) && Files.isRegularFile(indexPath)) {
-            Path segment0 = segmentPath(0);
-            Path segmentIndex = indexPathForSegment(segment0);
-            if (Files.exists(segment0)) {
-                Files.copy(indexPath, segmentIndex,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE);
+            return destination;
+        } catch (IOException | RuntimeException failure) {
+            try {
+                Files.deleteIfExists(staged);
+            } catch (IOException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
             }
+            throw failure;
         }
     }
 
@@ -509,8 +448,7 @@ public final class PartitionLog implements AutoCloseable {
         String baseName = logFileName();
         List<Path> result = new ArrayList<>();
         try (Stream<Path> entries = Files.list(directory)) {
-            entries.filter(Files::isRegularFile)
-                    .filter(path -> isSegmentPath(path, baseName))
+            entries.filter(path -> isSegmentPath(path, baseName))
                     .forEach(result::add);
         }
         result.sort(Comparator.comparing(this::parseSegmentBase));
@@ -570,8 +508,13 @@ public final class PartitionLog implements AutoCloseable {
         Path path = segmentPath(baseOffset);
         try {
             LogSegment segment = openSegment(path, baseOffset);
-            segment.initializeIndex();
-            return segment;
+            try {
+                segment.initializeIndex();
+                return segment;
+            } catch (IOException | RuntimeException failure) {
+                closeAfterFailure(segment, failure);
+                throw failure;
+            }
         } catch (IOException e) {
             throw new LogIOException("Unable to create segment: " + path, e);
         }
@@ -625,22 +568,11 @@ public final class PartitionLog implements AutoCloseable {
         return buffer.array();
     }
 
-    private void mirrorLegacyLog() {
+    private static void closeAfterFailure(LogSegment segment, Exception failure) {
         try {
-            if (segments.isEmpty()) {
-                return;
-            }
-            LogSegment active = segments.get(segments.size() - 1);
-            if (active.baseOffset() == 0) {
-                Files.copy(active.path(), logPath,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                if (active.index() != null) {
-                    Files.copy(active.index().indexPath(), indexPath,
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                }
-            }
-        } catch (IOException e) {
-            throw new LogIOException("Unable to mirror legacy partition log: " + logPath, e);
+            segment.close();
+        } catch (IOException closeFailure) {
+            failure.addSuppressed(closeFailure);
         }
     }
 
@@ -669,17 +601,6 @@ public final class PartitionLog implements AutoCloseable {
                 throw new IllegalStateException("Partition log is closed");
             }
         }
-    }
-
-    private static Path deriveIndexPath(Path logPath) {
-        Path fileName = logPath.getFileName();
-        if (fileName == null) {
-            throw new IllegalArgumentException("logPath must include a file name");
-        }
-        String name = fileName.toString();
-        int dot = name.lastIndexOf('.');
-        String baseName = dot > 0 ? name.substring(0, dot) : name;
-        return logPath.resolveSibling(baseName + ".index");
     }
 
     public record RecoveryStats(
