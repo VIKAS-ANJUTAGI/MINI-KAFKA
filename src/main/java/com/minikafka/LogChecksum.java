@@ -37,9 +37,12 @@ public final class LogChecksum {
             throw new IllegalArgumentException("invalid first checksum range");
         }
 
-        int crc = 0xFFFFFFFF;
-        crc = update(crc, first, 0, firstLength);
-        crc = update(crc, second, 0, second.length);
+        return crc32c(first, firstLength, second, 0, second.length);
+    }
+
+    static int crc32c(byte[] first, int firstLength, byte[] second, int offset, int length) {
+        int crc = update(0xFFFFFFFF, first, 0, firstLength);
+        crc = update(crc, second, offset, length);
         return crc ^ 0xFFFFFFFF;
     }
 

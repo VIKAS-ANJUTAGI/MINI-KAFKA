@@ -1,8 +1,6 @@
 package com.minikafka;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -37,6 +35,11 @@ public final class PartitionLog implements AutoCloseable {
     private final long segmentRecordLimit;
     private final int timestampIndexInterval;
     private final List<LogSegment> segments = new ArrayList<>();
+    private final AppendIO appendIO;
+    private PartitionOwnership ownership;
+    private Throwable writeFailure;
+    private boolean readsRequireRecovery;
+    private LogIOException maintenanceFailure;
     private long nextOffset;
     private long maxTimestamp;
     private RecoveryStats lastRecovery;
@@ -68,6 +71,14 @@ public final class PartitionLog implements AutoCloseable {
     public PartitionLog(Path logPath, int indexInterval, int maxRecordSize,
                         long segmentSize, long segmentRecordLimit,
                         int timestampIndexInterval) {
+        this(logPath, indexInterval, maxRecordSize, segmentSize, segmentRecordLimit,
+                timestampIndexInterval, new AppendIO());
+    }
+
+    PartitionLog(Path logPath, int indexInterval, int maxRecordSize,
+                 long segmentSize, long segmentRecordLimit, int timestampIndexInterval,
+                 AppendIO appendIO) {
+        this.appendIO = java.util.Objects.requireNonNull(appendIO);
         if (logPath == null) {
             throw new IllegalArgumentException("logPath must not be null");
         }
@@ -102,13 +113,15 @@ public final class PartitionLog implements AutoCloseable {
             if (parent != null) {
                 Files.createDirectories(parent);
             }
+            Path lockPath = parent.resolve("." + logFileName() + ".partition.lock");
+            ownership = PartitionOwnership.acquire(lockPath);
             recover();
             this.indexPath = segments.getFirst().index().indexPath();
-        } catch (CorruptedLogException | LogIOException e) {
-            closeSegments();
+        } catch (RuntimeException | Error e) {
+            closeAfterFailure(e);
             throw e;
         } catch (IOException e) {
-            closeSegments();
+            closeAfterFailure(e);
             throw new LogIOException("Unable to recover partition log: " + logPath, e);
         }
     }
@@ -116,7 +129,7 @@ public final class PartitionLog implements AutoCloseable {
     public long append(byte[] payload) {
         validatePayload(payload);
         synchronized (lock) {
-            ensureOpen();
+            ensureWritable();
             long timestamp = Math.max(System.currentTimeMillis(), maxTimestamp);
             return appendPayload(payload, timestamp);
         }
@@ -125,7 +138,7 @@ public final class PartitionLog implements AutoCloseable {
     public long append(byte[] payload, long timestamp) {
         validatePayload(payload);
         synchronized (lock) {
-            ensureOpen();
+            ensureWritable();
             if (timestamp < maxTimestamp) {
                 throw new IllegalArgumentException(
                         "timestamp must be greater than or equal to " + maxTimestamp);
@@ -144,66 +157,118 @@ public final class PartitionLog implements AutoCloseable {
     }
 
     private long appendPayload(byte[] payload, long timestamp) {
-            LogSegment active = segments.get(segments.size() - 1);
+        long offset = nextOffset;
+        LogSegment active = segments.getLast();
+        byte[] frame = RecordCodec.encode(offset, timestamp, payload, maxRecordSize);
+        long position;
+        try {
             if (shouldRoll(active)) {
-                active.setImmutable();
-                active = createSegment(nextOffset);
-                segments.add(active);
+                active = roll(active);
             }
+            position = active.fileLength();
+        } catch (RuntimeException failure) {
+            writeFailure = failure;
+            throw new AppendException(AppendException.Outcome.REJECTED, offset,
+                    "Unable to prepare segment for offset " + offset, failure);
+        }
+        try {
+            appendIO.write(active, frame);
+            appendIO.sync(active);
+        } catch (IOException | RuntimeException failure) {
+            // The OS may already have accepted a prefix or the entire record.
+            // Recovery under exclusive ownership decides what reached disk.
+            readsRequireRecovery = true;
+            writeFailure = failure;
+            throw new AppendException(AppendException.Outcome.UNKNOWN, offset,
+                    "Commit unknown at offset " + offset + "; close and recover", failure);
+        }
 
-            long offset = nextOffset;
-            long originalLength = active.fileLength();
+        nextOffset++;
+        maxTimestamp = timestamp;
+        active.incrementRecordCount();
+        active.setLastTimestamp(timestamp);
+        try {
+            updateIndexes(active, offset, timestamp, position);
+        } catch (RuntimeException failure) {
+            // A failure applying an in-memory entry can make live lookups unreliable.
+            readsRequireRecovery = true;
+            writeFailure = failure;
+            reportMaintenanceFailure("in-memory index update", offset, failure);
+            return offset;
+        }
+
+        if (position >= segmentSize - frame.length || active.recordCount() >= segmentRecordLimit) {
             try {
-                byte[] encoded = encode(offset, timestamp, payload);
-                active.append(encoded);
-                active.sync();
-
-                nextOffset++;
-                maxTimestamp = timestamp;
-                active.incrementRecordCount();
-                active.setLastTimestamp(timestamp);
-                try {
-                    active.index().appendEntryIfNeeded(offset, originalLength);
-                } catch (RuntimeException indexFailure) {
-                    throw new LogIOException(
-                            "Log record appended at offset " + offset
-                                    + " but sparse index update failed; restart may rebuild it",
-                            indexFailure);
-                }
-                try {
-                    active.timestampIndex().appendEntryIfNeeded(
-                            active.recordCount() - 1,
-                            timestamp,
-                            offset,
-                            originalLength);
-                } catch (RuntimeException indexFailure) {
-                    throw new LogIOException(
-                            "Log record appended at offset " + offset
-                                    + " but timestamp index update failed; restart may rebuild it",
-                            indexFailure);
-                }
-
-                if (shouldRoll(active)) {
-                    active.setImmutable();
-                    segments.add(createSegment(nextOffset));
-                }
-                return offset;
-            } catch (LogIOException e) {
-                throw e;
-            } catch (IOException e) {
-                try {
-                    active.truncate(originalLength);
-                } catch (IOException rollbackFailure) {
-                    e.addSuppressed(rollbackFailure);
-                }
-                throw new LogIOException("Unable to append record at offset " + offset, e);
+                roll(active);
+            } catch (RuntimeException failure) {
+                writeFailure = failure;
+                reportMaintenanceFailure("segment roll", offset, failure);
             }
+        }
+        return offset;
+    }
+
+    private LogSegment roll(LogSegment previous) {
+        LogSegment next = createSegment(nextOffset);
+        segments.add(next);
+        previous.setImmutable();
+        return next;
+    }
+
+    private void updateIndexes(LogSegment segment, long offset, long timestamp, long position) {
+        PartitionIndex offsets = segment.index();
+        TimestampIndex times = segment.timestampIndex();
+        if (offsets.addEntryIfNeeded(offset, position)) {
+            try {
+                appendIO.persist(offsets);
+            } catch (RuntimeException failure) {
+                reportMaintenanceFailure("offset index", offset, failure);
+            }
+        }
+        if (times.addEntryIfNeeded(segment.recordCount() - 1, timestamp, offset, position)) {
+            try {
+                appendIO.persist(times);
+            } catch (RuntimeException failure) {
+                reportMaintenanceFailure("timestamp index", offset, failure);
+            }
+        }
+    }
+
+    private void reportMaintenanceFailure(String operation, long offset, Throwable cause) {
+        maintenanceFailure = new LogIOException(
+                "Committed offset " + offset + "; " + operation + " failed", cause);
+    }
+
+    /** Most recent post-commit failure during this open session. */
+    public Optional<LogIOException> lastMaintenanceFailure() {
+        synchronized (lock) {
+            return Optional.ofNullable(maintenanceFailure);
+        }
+    }
+
+    private void ensureWritable() {
+        ensureOpen();
+        if (writeFailure != null) {
+            throw new AppendException(AppendException.Outcome.REJECTED, nextOffset,
+                    "Partition requires recovery before appending", writeFailure);
+        }
+        if (nextOffset == Long.MAX_VALUE) {
+            throw new AppendException(AppendException.Outcome.REJECTED, nextOffset,
+                    "Partition offset space exhausted", null);
+        }
+    }
+
+    private void ensureReadable() {
+        ensureOpen();
+        if (readsRequireRecovery) {
+            throw new LogIOException("Partition requires recovery before reading", writeFailure);
+        }
     }
 
     public Optional<LogRecord> read(long offset) {
         validateReadOffset(offset);
         synchronized (lock) {
-            ensureOpen();
+            ensureReadable();
             if (offset >= nextOffset) {
                 return Optional.empty();
             }
@@ -231,7 +296,7 @@ public final class PartitionLog implements AutoCloseable {
         }
 
         synchronized (lock) {
-            ensureOpen();
+            ensureReadable();
             if (offset >= nextOffset) {
                 return List.of();
             }
@@ -263,7 +328,7 @@ public final class PartitionLog implements AutoCloseable {
 
     public OptionalLong offsetForTimestamp(long timestamp) {
         synchronized (lock) {
-            ensureOpen();
+            ensureReadable();
             try {
                 // Offset order also works for older histories with decreasing segment boundaries.
                 for (LogSegment segment : segments) {
@@ -350,7 +415,29 @@ public final class PartitionLog implements AutoCloseable {
     @Override
     public void close() {
         synchronized (lock) {
-            closeSegments();
+            IOException failure = null;
+            for (LogSegment segment : segments) {
+                try {
+                    segment.close();
+                } catch (IOException e) {
+                    if (failure == null) failure = e;
+                    else failure.addSuppressed(e);
+                }
+            }
+            segments.clear();
+            if (ownership != null) {
+                try {
+                    ownership.close();
+                } catch (IOException e) {
+                    if (failure == null) failure = e;
+                    else failure.addSuppressed(e);
+                } finally {
+                    ownership = null;
+                }
+            }
+            if (failure != null) {
+                throw new LogIOException("Unable to close partition " + logPath, failure);
+            }
         }
     }
 
@@ -383,6 +470,8 @@ public final class PartitionLog implements AutoCloseable {
             try {
                 recovery = segment.recover(
                         recoveredOffset, active, maxRecordSize);
+                // A complete frame left by an uncertain append becomes durable before exposure.
+                if (active && recovery.validRecords() > 0) segment.sync();
             } catch (RuntimeException | IOException e) {
                 closeAfterFailure(segment, e);
                 throw e;
@@ -507,9 +596,10 @@ public final class PartitionLog implements AutoCloseable {
     private LogSegment createSegment(long baseOffset) {
         Path path = segmentPath(baseOffset);
         try {
+            Files.createFile(path);
             LogSegment segment = openSegment(path, baseOffset);
             try {
-                segment.initializeIndex();
+                appendIO.initialize(segment);
                 return segment;
             } catch (IOException | RuntimeException failure) {
                 closeAfterFailure(segment, failure);
@@ -547,27 +637,6 @@ public final class PartitionLog implements AutoCloseable {
         return selected;
     }
 
-    private byte[] encode(long offset, long timestamp, byte[] payload) {
-        int totalLength = RECORD_HEADER_SIZE + payload.length;
-        ByteBuffer buffer = ByteBuffer.allocate(totalLength).order(ByteOrder.BIG_ENDIAN);
-        buffer.putInt(MAGIC);
-        buffer.putInt(RECORD_VERSION);
-        buffer.putInt(totalLength);
-        buffer.putLong(offset);
-        buffer.putLong(timestamp);
-        buffer.putInt(payload.length);
-        buffer.putInt(0);
-        buffer.putInt(0);
-        buffer.put(payload);
-        byte[] headerWithoutChecksum = new byte[RECORD_HEADER_SIZE - 4];
-        System.arraycopy(buffer.array(), 0, headerWithoutChecksum, 0,
-                headerWithoutChecksum.length);
-        int checksum = LogChecksum.crc32c(
-                headerWithoutChecksum, headerWithoutChecksum.length, payload);
-        buffer.putInt(RECORD_HEADER_SIZE - 4, checksum);
-        return buffer.array();
-    }
-
     private static void closeAfterFailure(LogSegment segment, Exception failure) {
         try {
             segment.close();
@@ -576,13 +645,11 @@ public final class PartitionLog implements AutoCloseable {
         }
     }
 
-    private void closeSegments() {
-        for (LogSegment segment : segments) {
-            try {
-                segment.close();
-            } catch (IOException e) {
-                // Preserve the original storage exception where possible.
-            }
+    private void closeAfterFailure(Throwable failure) {
+        try {
+            close();
+        } catch (LogIOException closeFailure) {
+            failure.addSuppressed(closeFailure);
         }
     }
 

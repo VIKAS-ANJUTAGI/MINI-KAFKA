@@ -46,7 +46,7 @@ numbered segments. Orphaned `.migrating` files are ignored.
 An invalid or incomplete legacy stream fails import before publication. Import
 requires filesystem support for a same-directory atomic move. A provider that
 cannot supply it causes open to fail, leaving the original available for retry.
-Use a single owner per partition during recovery and append. Data files are
+Data files are
 synced and index files are forced, but directory-entry persistence after power
 loss depends on the OS and filesystem. The code does not sync parent directories.
 
@@ -93,3 +93,32 @@ in logical offset order, and future appends must reach the historical maximum.
 Timestamps must be nondecreasing *within* each segment. Recovery rejects an
 internal decrease with its byte position. Framed v1 records contribute timestamp
 zero.
+
+## Partition ownership and append results
+
+Each open `PartitionLog` holds an exclusive OS file lock on
+`.<partition>.partition.lock` beside its segments, from before recovery through
+close. Contending owners fail immediately. The lock file remains after release.
+Leave it in place and use a filesystem that supports exclusive file locking.
+Direct file edits and programs that ignore locks can bypass this protection.
+
+| Append result | Meaning for the caller |
+|---|---|
+| Returned offset | The complete frame was written and data sync succeeded. The record is committed. |
+| Rejected | Argument and closed-log errors retain their existing exception types. Operational rejection uses `AppendException.Outcome.REJECTED`. This invocation wrote no record. |
+| Unknown | `AppendException.Outcome.UNKNOWN` carries the candidate offset. Write or sync failed and some or all bytes may already be on disk. |
+
+After an unknown outcome the owner rejects further writes and record reads.
+Close and reopen to recover. Recovery verifies frames, repairs eligible active
+tails, and syncs a nonempty recovered active segment before exposing it. Inspect
+the candidate offset before retrying. A complete frame can survive a reported
+failure; an incomplete tail can be removed and its offset used after recovery.
+A blind retry can duplicate an event. There is no exactly-once delivery guarantee.
+
+Index persistence follows the data commit. Live index entries stay usable on a
+persistence failure; recovery rebuilds stale indexes. Inspect
+`lastMaintenanceFailure()` for the latest post-commit maintenance error during
+the current session. A failed post-commit roll still returns the committed
+offset and blocks further appends until reopen. A roll failure before the write
+rejects that append. Data sync relies on the storage stack honoring flushes;
+files and directory entries have different power-loss guarantees.

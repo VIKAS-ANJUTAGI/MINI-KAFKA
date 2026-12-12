@@ -129,9 +129,7 @@ public final class PartitionIndex {
     }
 
     public void appendEntryIfNeeded(long offset, long position) {
-        if (offset == baseOffset || offset % interval == 0) {
-            OffsetPosition entry = new OffsetPosition(offset, position);
-            entries.add(entry);
+        if (addEntryIfNeeded(offset, position)) {
             try {
                 write();
             } catch (RuntimeException e) {
@@ -139,6 +137,15 @@ public final class PartitionIndex {
                 throw e;
             }
         }
+    }
+
+    boolean addEntryIfNeeded(long offset, long position) {
+        if (offset == baseOffset || offset % interval == 0) {
+            OffsetPosition entry = new OffsetPosition(offset, position);
+            entries.add(entry);
+            return true;
+        }
+        return false;
     }
 
     private static List<OffsetPosition> scanLog(
@@ -151,87 +158,11 @@ public final class PartitionIndex {
             long offset = baseOffset;
 
             while (position < fileLength) {
-                log.seek(position);
-                if (fileLength - position < PartitionLog.LEGACY_RECORD_HEADER_SIZE) {
-                    throw new CorruptedLogException(
-                            logPath + ": incomplete final record at byte " + position);
-                }
-                byte[] legacyHeader = new byte[PartitionLog.LEGACY_RECORD_HEADER_SIZE];
-                log.readFully(legacyHeader);
-                ByteBuffer buffer = ByteBuffer.wrap(legacyHeader).order(ByteOrder.BIG_ENDIAN);
-                int magic = buffer.getInt();
-                int version = buffer.getInt();
-                int totalLength = buffer.getInt();
-                long recordOffset = buffer.getLong();
-                int payloadLength;
-                int reserved;
-                int checksum;
-                int headerSize;
-                byte[] header;
-                if (version == PartitionLog.LEGACY_RECORD_VERSION) {
-                    payloadLength = buffer.getInt();
-                    reserved = buffer.getInt();
-                    checksum = buffer.getInt();
-                    headerSize = PartitionLog.LEGACY_RECORD_HEADER_SIZE;
-                    header = legacyHeader;
-                } else if (version == PartitionLog.RECORD_VERSION) {
-                    if (fileLength - position < PartitionLog.RECORD_HEADER_SIZE) {
-                        throw new CorruptedLogException(
-                                logPath + ": incomplete version-2 header at byte " + position);
-                    }
-                    log.seek(position);
-                    header = new byte[PartitionLog.RECORD_HEADER_SIZE];
-                    log.readFully(header);
-                    ByteBuffer version2 = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
-                    version2.getInt();
-                    version2.getInt();
-                    totalLength = version2.getInt();
-                    recordOffset = version2.getLong();
-                    version2.getLong();
-                    payloadLength = version2.getInt();
-                    reserved = version2.getInt();
-                    checksum = version2.getInt();
-                    headerSize = PartitionLog.RECORD_HEADER_SIZE;
-                } else {
-                    throw new CorruptedLogException(
-                            logPath + ": unsupported record version " + version);
-                }
-
-                if (magic != PartitionLog.MAGIC
-                        || reserved != 0
-                        || payloadLength < 0
-                        || payloadLength > maxRecordSize - headerSize
-                        || totalLength != headerSize + payloadLength) {
-                    throw new CorruptedLogException(
-                            logPath + ": invalid record structure at byte " + position);
-                }
-                if (recordOffset != offset) {
-                    throw new CorruptedLogException(
-                            logPath + ": expected offset " + offset
-                                    + " but found " + recordOffset + " at byte " + position);
-                }
-
-                long recordEnd = position + (long) totalLength;
-                if (recordEnd > fileLength) {
-                    throw new CorruptedLogException(
-                            logPath + ": incomplete record at offset " + offset
-                                    + " at byte " + position);
-                }
-
-                byte[] payload = new byte[payloadLength];
-                log.readFully(payload);
-                int actualChecksum = LogChecksum.crc32c(
-                        header, headerSize - 4, payload);
-                if (actualChecksum != checksum) {
-                    throw new CorruptedLogException(
-                            logPath + ": CRC32C mismatch at offset " + offset
-                                    + " at byte " + position);
-                }
-
+                RecordCodec.read(log, logPath, position, maxRecordSize, offset);
                 if (offset == baseOffset || offset % interval == 0) {
                     result.add(new OffsetPosition(offset, position));
                 }
-                position = recordEnd;
+                position = log.getFilePointer();
                 offset++;
             }
         } catch (CorruptedLogException e) {
@@ -298,7 +229,7 @@ public final class PartitionIndex {
         return entries;
     }
 
-    private void write() {
+    void write() {
         Path parent = indexPath.toAbsolutePath().getParent();
         if (parent != null) {
             try {
