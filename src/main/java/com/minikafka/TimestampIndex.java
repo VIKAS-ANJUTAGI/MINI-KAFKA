@@ -37,6 +37,13 @@ public final class TimestampIndex {
     public static TimestampIndex loadOrRebuild(
             Path segmentPath, Path indexPath, int interval, int maxRecordSize,
             long baseOffset) {
+        return loadOrRebuild(
+                segmentPath, indexPath, interval, maxRecordSize, baseOffset, new AppendIO());
+    }
+
+    static TimestampIndex loadOrRebuild(
+            Path segmentPath, Path indexPath, int interval, int maxRecordSize,
+            long baseOffset, AppendIO appendIO) {
         if (interval <= 0) {
             throw new IllegalArgumentException("timestampIndexInterval must be positive");
         }
@@ -62,7 +69,7 @@ public final class TimestampIndex {
 
         TimestampIndex rebuiltIndex =
                 new TimestampIndex(indexPath, interval, baseOffset, expected, true);
-        rebuiltIndex.write();
+        appendIO.rebuild(rebuiltIndex);
         return rebuiltIndex;
     }
 
@@ -212,12 +219,14 @@ public final class TimestampIndex {
     }
 
     void write() {
+        Path temp = null;
+        IOException failure = null;
         try {
             Path parent = indexPath.toAbsolutePath().getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
-            Path temp = Files.createTempFile(parent,
+            temp = Files.createTempFile(parent,
                     indexPath.getFileName().toString() + ".tmp", ".tmp");
             try (FileChannel channel = FileChannel.open(
                     temp, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
@@ -246,9 +255,22 @@ public final class TimestampIndex {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temp, indexPath, StandardCopyOption.REPLACE_EXISTING);
             }
+            temp = null;
         } catch (IOException e) {
+            failure = e;
+        } finally {
+            if (temp != null) {
+                try {
+                    Files.deleteIfExists(temp);
+                } catch (IOException cleanupFailure) {
+                    if (failure == null) failure = cleanupFailure;
+                    else failure.addSuppressed(cleanupFailure);
+                }
+            }
+        }
+        if (failure != null) {
             throw new LogIOException(
-                    "Unable to write timestamp index: " + indexPath, e);
+                    "Unable to write timestamp index: " + indexPath, failure);
         }
     }
 }

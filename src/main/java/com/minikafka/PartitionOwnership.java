@@ -15,6 +15,7 @@ final class PartitionOwnership implements AutoCloseable {
     private static final Set<Path> HELD = new HashSet<>();
     private final Path path;
     private final FileLock lock;
+    private boolean closed;
 
     private PartitionOwnership(Path path, FileLock lock) {
         this.path = path;
@@ -58,10 +59,22 @@ final class PartitionOwnership implements AutoCloseable {
     @Override
     public void close() throws IOException {
         synchronized (PartitionOwnership.class) {
-            try (FileChannel channel = lock.channel()) {
-                lock.release();
-            } finally {
+            if (closed) {
+                return;
+            }
+            FileChannel channel = lock.channel();
+            IOException failure = null;
+            try {
+                channel.close();
+            } catch (IOException e) {
+                failure = e;
+            }
+            if (!channel.isOpen()) {
+                closed = true;
                 HELD.remove(path);
+            }
+            if (failure != null) {
+                throw failure;
             }
         }
     }

@@ -70,6 +70,8 @@ segment boundaries. A sparse index supplies the starting byte position. Records
 scanned before the requested offset are validated and skipped. Empty partitions,
 offsets at or beyond the end, and zero counts yield an empty list. Negative
 offsets or counts are rejected. A valid zero-count request also works after close.
+Other record reads and appends on a closed partition throw
+`IllegalStateException`.
 
 ## Timestamp lookup and ordering
 
@@ -101,6 +103,9 @@ Each open `PartitionLog` holds an exclusive OS file lock on
 close. Contending owners fail immediately. The lock file remains after release.
 Leave it in place and use a filesystem that supports exclusive file locking.
 Direct file edits and programs that ignore locks can bypass this protection.
+Close is serialized with reads and appends. If a segment cannot be closed,
+record access remains disabled and ownership is retained; call `close()` again
+to retry cleanup. Ownership is released only after segment resources are closed.
 
 | Append result | Meaning for the caller |
 |---|---|

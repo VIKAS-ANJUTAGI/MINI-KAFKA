@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -26,15 +27,22 @@ class AppendDurabilityTest {
         try (PartitionLog log = open(100, new AppendIO())) {
             log.append(new byte[]{7}, 10);
         }
+        boolean[] rollbackAttempted = {false};
         AppendIO partial = new AppendIO() {
             @Override void write(LogSegment segment, byte[] frame) throws IOException {
                 segment.append(Arrays.copyOf(frame, written));
                 throw new IOException("interrupted write");
             }
+
+            @Override void truncate(LogSegment segment, long length) {
+                rollbackAttempted[0] = true;
+                throw new AssertionError("ambiguous appends must not attempt rollback");
+            }
         };
         try (PartitionLog log = open(100, partial)) {
             assertUnknownAndFenced(log);
         }
+        assertFalse(rollbackAttempted[0]);
         try (PartitionLog recovered = open(100, new AppendIO())) {
             assertEquals(1, recovered.nextOffset());
             assertArrayEquals(new byte[]{7}, recovered.read(0).orElseThrow().payload());
@@ -146,6 +154,66 @@ class AppendDurabilityTest {
         }
         try (PartitionLog recovered = open(1, new AppendIO())) {
             assertEquals(1, recovered.nextOffset());
+        }
+    }
+
+    @Test
+    void segmentCreationConflictRejectsWithoutChangingHistory() throws IOException {
+        Path segmentZero;
+        try (PartitionLog log = open(100, new AppendIO())) {
+            log.append(new byte[]{1}, 10);
+            segmentZero = log.segmentFiles().getFirst();
+        }
+        byte[] committed = Files.readAllBytes(segmentZero);
+        Path nextSegment = directory.resolve("events-00000000000000000001.log");
+        try (PartitionLog log = open(1, new AppendIO())) {
+            Files.createFile(nextSegment);
+            var failure = assertThrows(
+                    AppendException.class, () -> log.append(new byte[]{2}, 11));
+            assertEquals(AppendException.Outcome.REJECTED, failure.outcome());
+            assertEquals(1, log.nextOffset());
+            assertArrayEquals(committed, Files.readAllBytes(segmentZero));
+        }
+        try (PartitionLog recovered = open(100, new AppendIO())) {
+            assertEquals(1, recovered.nextOffset());
+            assertEquals(1, recovered.append(new byte[]{2}, 11));
+        }
+    }
+
+    @Test
+    void abruptJvmTerminationAfterWriteRecoversCompleteRecord() throws Exception {
+        Path path = directory.resolve("crash.log");
+        try (PartitionLog log = new PartitionLog(path)) {
+            log.append(new byte[]{1}, 10);
+        }
+        Process process = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), CrashProbe.class.getName(),
+                path.toString()).inheritIO().start();
+        try {
+            assertTrue(process.waitFor(20, TimeUnit.SECONDS));
+            assertEquals(23, process.exitValue());
+        } finally {
+            process.destroyForcibly();
+        }
+
+        try (PartitionLog recovered = new PartitionLog(path)) {
+            assertEquals(2, recovered.nextOffset());
+            assertArrayEquals(new byte[]{2}, recovered.read(1).orElseThrow().payload());
+            assertEquals(2, recovered.append(new byte[]{3}, 30));
+        }
+    }
+
+    public static class CrashProbe {
+        public static void main(String[] args) {
+            AppendIO haltAfterWrite = new AppendIO() {
+                @Override void write(LogSegment segment, byte[] frame) throws IOException {
+                    super.write(segment, frame);
+                    Runtime.getRuntime().halt(23);
+                }
+            };
+            new PartitionLog(Path.of(args[0]), 1, 128, 4096, 100, 1, haltAfterWrite)
+                    .append(new byte[]{2}, 20);
         }
     }
 }

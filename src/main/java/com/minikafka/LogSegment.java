@@ -16,6 +16,7 @@ public final class LogSegment implements AutoCloseable {
     private final int maxRecordSize;
     private final int timestampIndexInterval;
     private final Path timestampIndexPath;
+    private final AppendIO appendIO;
     private RandomAccessFile file;
     private PartitionIndex index;
     private TimestampIndex timestampIndex;
@@ -26,6 +27,13 @@ public final class LogSegment implements AutoCloseable {
     public LogSegment(Path path, long baseOffset, Path indexPath,
                       int indexInterval, int maxRecordSize,
                       int timestampIndexInterval) {
+        this(path, baseOffset, indexPath, indexInterval, maxRecordSize,
+                timestampIndexInterval, new AppendIO());
+    }
+
+    LogSegment(Path path, long baseOffset, Path indexPath,
+               int indexInterval, int maxRecordSize,
+               int timestampIndexInterval, AppendIO appendIO) {
         this.path = path;
         this.baseOffset = baseOffset;
         this.indexPath = indexPath;
@@ -33,9 +41,13 @@ public final class LogSegment implements AutoCloseable {
         this.maxRecordSize = maxRecordSize;
         this.timestampIndexInterval = timestampIndexInterval;
         this.timestampIndexPath = timestampIndexPath(path);
+        this.appendIO = appendIO;
     }
 
     public void open() throws IOException {
+        if (isOpen()) {
+            return;
+        }
         file = new RandomAccessFile(path.toFile(), "rw");
     }
 
@@ -47,16 +59,16 @@ public final class LogSegment implements AutoCloseable {
     }
 
     private void loadIndexes() {
-        index = PartitionIndex.loadOrRebuild(
+        index = appendIO.loadPartitionIndex(
                 path, indexPath, indexInterval, maxRecordSize, baseOffset);
-        timestampIndex = TimestampIndex.loadOrRebuild(
+        timestampIndex = appendIO.loadTimestampIndex(
                 path, timestampIndexPath, timestampIndexInterval,
                 maxRecordSize, baseOffset);
     }
 
     public TimestampIndex timestampIndex() {
         if (timestampIndex == null) {
-            timestampIndex = TimestampIndex.loadOrRebuild(
+            timestampIndex = appendIO.loadTimestampIndex(
                     path, timestampIndexPath, timestampIndexInterval,
                     maxRecordSize, baseOffset);
         }
@@ -167,7 +179,7 @@ public final class LogSegment implements AutoCloseable {
                 frame = RecordCodec.read(file, path, position, maxSize, currentOffset);
             } catch (RecordCodec.DecodeException e) {
                 if (!active || e.fault == RecordCodec.Fault.CORRUPT) throw e;
-                truncate(position);
+                appendIO.truncate(this, position);
                 invalid++;
                 break;
             }
@@ -265,7 +277,7 @@ public final class LogSegment implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        if (file != null) {
+        if (isOpen()) {
             file.close();
         }
     }

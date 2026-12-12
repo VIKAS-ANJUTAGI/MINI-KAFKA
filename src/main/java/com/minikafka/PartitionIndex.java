@@ -53,6 +53,13 @@ public final class PartitionIndex {
     public static PartitionIndex loadOrRebuild(
             Path logPath, Path indexPath, int interval, int maxRecordSize,
             long baseOffset) {
+        return loadOrRebuild(
+                logPath, indexPath, interval, maxRecordSize, baseOffset, new AppendIO());
+    }
+
+    static PartitionIndex loadOrRebuild(
+            Path logPath, Path indexPath, int interval, int maxRecordSize,
+            long baseOffset, AppendIO appendIO) {
         if (interval <= 0) {
             throw new IllegalArgumentException("indexInterval must be positive");
         }
@@ -78,7 +85,7 @@ public final class PartitionIndex {
 
         PartitionIndex rebuiltIndex =
                 new PartitionIndex(indexPath, interval, expected, true, baseOffset);
-        rebuiltIndex.write();
+        appendIO.rebuild(rebuiltIndex);
         return rebuiltIndex;
     }
 
@@ -240,8 +247,10 @@ public final class PartitionIndex {
         }
 
         String prefix = indexPath.getFileName().toString() + ".tmp";
+        Path temp = null;
+        IOException failure = null;
         try {
-            Path temp = Files.createTempFile(parent, prefix, ".tmp");
+            temp = Files.createTempFile(parent, prefix, ".tmp");
             try (FileChannel channel = FileChannel.open(
                     temp,
                     StandardOpenOption.WRITE,
@@ -271,8 +280,21 @@ public final class PartitionIndex {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temp, indexPath, StandardCopyOption.REPLACE_EXISTING);
             }
+            temp = null;
         } catch (IOException e) {
-            throw new LogIOException("Unable to write partition index: " + indexPath, e);
+            failure = e;
+        } finally {
+            if (temp != null) {
+                try {
+                    Files.deleteIfExists(temp);
+                } catch (IOException cleanupFailure) {
+                    if (failure == null) failure = cleanupFailure;
+                    else failure.addSuppressed(cleanupFailure);
+                }
+            }
+        }
+        if (failure != null) {
+            throw new LogIOException("Unable to write partition index: " + indexPath, failure);
         }
     }
 }

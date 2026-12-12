@@ -35,8 +35,11 @@ public final class PartitionLog implements AutoCloseable {
     private final long segmentRecordLimit;
     private final int timestampIndexInterval;
     private final List<LogSegment> segments = new ArrayList<>();
+    private final List<LogSegment> openSegments = new ArrayList<>();
     private final AppendIO appendIO;
     private PartitionOwnership ownership;
+    private boolean closing;
+    private boolean closed;
     private Throwable writeFailure;
     private boolean readsRequireRecovery;
     private LogIOException maintenanceFailure;
@@ -415,26 +418,35 @@ public final class PartitionLog implements AutoCloseable {
     @Override
     public void close() {
         synchronized (lock) {
-            IOException failure = null;
-            for (LogSegment segment : segments) {
+            Throwable failure = null;
+            closing = true;
+            for (LogSegment segment : openSegments) {
                 try {
-                    segment.close();
-                } catch (IOException e) {
+                    appendIO.close(segment);
+                } catch (IOException | RuntimeException e) {
                     if (failure == null) failure = e;
                     else failure.addSuppressed(e);
                 }
             }
-            segments.clear();
-            if (ownership != null) {
+
+            boolean resourcesOpen = openSegments.stream().anyMatch(LogSegment::isOpen);
+            if (!resourcesOpen) {
+                openSegments.clear();
+                segments.clear();
+            } else if (failure == null) {
+                failure = new IOException("Partition resources remain open: " + logPath);
+            }
+
+            if (openSegments.isEmpty() && ownership != null) {
                 try {
                     ownership.close();
-                } catch (IOException e) {
+                    ownership = null;
+                } catch (IOException | RuntimeException e) {
                     if (failure == null) failure = e;
                     else failure.addSuppressed(e);
-                } finally {
-                    ownership = null;
                 }
             }
+            closed = openSegments.isEmpty() && ownership == null;
             if (failure != null) {
                 throw new LogIOException("Unable to close partition " + logPath, failure);
             }
@@ -463,8 +475,8 @@ public final class PartitionLog implements AutoCloseable {
                         logPath + ": invalid segment ordering: expected base "
                                 + expectedBase + " but found " + base);
             }
-
             LogSegment segment = openSegment(segmentPath, base);
+            segments.add(segment);
             boolean active = segmentPath.equals(discovered.get(discovered.size() - 1));
             SegmentRecovery recovery;
             try {
@@ -483,7 +495,6 @@ public final class PartitionLog implements AutoCloseable {
             if (segment.indexRebuilt()) {
                 indexRebuilt = true;
             }
-            segments.add(segment);
             expectedBase = recoveredOffset;
         }
 
@@ -588,8 +599,9 @@ public final class PartitionLog implements AutoCloseable {
     private LogSegment openSegment(Path path, long baseOffset) throws IOException {
         LogSegment segment = new LogSegment(
                 path, baseOffset, indexPathForSegment(path),
-                indexInterval, maxRecordSize, timestampIndexInterval);
+                indexInterval, maxRecordSize, timestampIndexInterval, appendIO);
         segment.open();
+        openSegments.add(segment);
         return segment;
     }
 
@@ -637,10 +649,10 @@ public final class PartitionLog implements AutoCloseable {
         return selected;
     }
 
-    private static void closeAfterFailure(LogSegment segment, Exception failure) {
+    private void closeAfterFailure(LogSegment segment, Exception failure) {
         try {
-            segment.close();
-        } catch (IOException closeFailure) {
+            appendIO.close(segment);
+        } catch (IOException | RuntimeException closeFailure) {
             failure.addSuppressed(closeFailure);
         }
     }
@@ -648,7 +660,7 @@ public final class PartitionLog implements AutoCloseable {
     private void closeAfterFailure(Throwable failure) {
         try {
             close();
-        } catch (LogIOException closeFailure) {
+        } catch (RuntimeException | Error closeFailure) {
             failure.addSuppressed(closeFailure);
         }
     }
@@ -660,7 +672,7 @@ public final class PartitionLog implements AutoCloseable {
     }
 
     private void ensureOpen() {
-        if (segments.isEmpty()) {
+        if (closing || closed || segments.isEmpty()) {
             throw new IllegalStateException("Partition log is closed");
         }
         for (LogSegment segment : segments) {
