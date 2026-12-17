@@ -50,6 +50,23 @@ round robin. The fixed hash algorithm makes key selection stable across JVM
 restarts while the topic's partition count is unchanged. Unkeyed routing keeps
 one atomic counter per accessed topic, not per key or message.
 
+## Broker service and request handling
+
+`BrokerService` owns `TopicManager` and `PartitionRouter` for one storage-root
+lifetime. Its API handles ping, topic creation, metadata lookup, and partition
+selection without exposing closable `PartitionLog` instances. Close the service
+after stopping its `TcpServer`; shutdown waits for active operations, rejects
+new ones, and can be retried if storage cleanup fails. `BrokerRequestHandler`
+adapts the existing protocol models and can be supplied to `TcpServer`.
+
+The handler supports PING, CREATE_TOPIC, and METADATA. An empty metadata topic
+list requests all topics; unknown or invalid requested names carry per-topic
+status codes. Replication factor 1 is accepted; 0 is invalid and values above
+1 are unsupported. Existing error codes are reused: duplicate and invalid
+topics use `INVALID_ARGUMENT`, unknown metadata topics use `UNKNOWN_TOPIC`,
+unsupported replication/PRODUCE/FETCH use `UNSUPPORTED_OPERATION`, and storage
+or lifecycle failures use `INTERNAL_ERROR`.
+
 ## Build and test
 
 ```bash

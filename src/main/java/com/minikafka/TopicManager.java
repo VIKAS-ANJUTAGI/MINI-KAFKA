@@ -83,14 +83,13 @@ public final class TopicManager implements AutoCloseable {
                 .filter(existing -> existing.equalsIgnoreCase(topicName))
                 .findFirst().orElse(null);
         if (caseAlias != null) {
-            throw new IllegalStateException(
-                    "Topic name conflicts with existing topic: " + caseAlias);
+            throw new TopicAlreadyExistsException(caseAlias);
         }
         if (Files.exists(topicDirectory(topicName), LinkOption.NOFOLLOW_LINKS)) {
             if (!topics.containsKey(topicName)) {
                 loadAndCacheTopic(topicName);
             }
-            throw new IllegalStateException("Topic already exists: " + topicName);
+            throw new TopicAlreadyExistsException(topicName);
         }
 
         Path staging = storageRoot.resolve(STAGING_PREFIX + UUID.randomUUID());
@@ -149,7 +148,7 @@ public final class TopicManager implements AutoCloseable {
             state = loadAndCacheTopic(topicName);
         }
         if (state == null) {
-            throw new IllegalArgumentException("Unknown topic: " + topicName);
+            throw new UnknownTopicException(topicName);
         }
         return state.metadata();
     }
@@ -165,7 +164,7 @@ public final class TopicManager implements AutoCloseable {
             state = loadAndCacheTopic(topicPartition.topicName());
         }
         if (state == null) {
-            throw new IllegalArgumentException("Unknown topic: " + topicPartition.topicName());
+            throw new UnknownTopicException(topicPartition.topicName());
         }
         if (topicPartition.partitionId() >= state.metadata().partitionCount()) {
             throw new IllegalArgumentException("Unknown partition: " + topicPartition);
