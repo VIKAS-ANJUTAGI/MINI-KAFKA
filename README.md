@@ -2,6 +2,40 @@
 
 A minimal Java 21 append-only partition log.
 
+## Topics and partitions
+
+`TopicManager` owns one storage root at a time and persists topics beneath
+`<root>/topics/<topic-name>/`. Each topic has a versioned, checksummed
+`metadata.bin` file and a `partitions/partition-NNNNN/partition.log` directory
+for every configured partition. Partition logs are the existing `PartitionLog`
+implementation, so offsets, record framing, recovery, indexes, and append
+durability remain independent per partition.
+
+Create a manager with `new TopicManager(root)`, then use `createTopic(name,
+partitionCount)`, `listTopics()`, `getTopicMetadata(name)`, and
+`getPartition(new TopicPartition(name, partitionId))`. The manager serializes
+its operations and holds an exclusive root lock until all partition resources
+are closed. If close reports a resource failure, call `close()` again to retry
+cleanup. Topic names are restricted to safe ASCII filesystem names, and a
+topic may contain from 1 to 10,000 partitions. Names that differ only by
+letter case are treated as conflicts to avoid filesystem aliases.
+
+New topics are initialized in a private staging directory and made visible by
+a same-filesystem atomic directory move only after all partition logs and
+metadata have initialized successfully. On startup, abandoned staging
+directories are removed, while committed topics are validated and recovered.
+Malformed metadata, missing or extra partition directories, and invalid topic
+directory structures fail recovery rather than being silently repaired.
+
+Metadata files are forced before publication, and `PartitionLog` retains its
+existing data and index durability behavior. The implementation does not sync
+the containing directories; atomic rename and metadata durability across power
+loss therefore depend on the operating system and filesystem. A crash before
+topic-directory publication leaves an uncommitted staging directory that is
+discarded on next startup. A crash after publication leaves a committed topic
+that is recovered on restart. External programs that ignore the root lock can
+still modify storage, and no exactly-once messaging guarantee is provided.
+
 ## Build and test
 
 ```bash
