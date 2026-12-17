@@ -18,7 +18,10 @@ its operations and holds an exclusive root lock until all partition resources
 are closed. If close reports a resource failure, call `close()` again to retry
 cleanup. Topic names are restricted to safe ASCII filesystem names, and a
 topic may contain from 1 to 10,000 partitions. Names that differ only by
-letter case are treated as conflicts to avoid filesystem aliases.
+letter case are treated as conflicts to avoid filesystem aliases. Partition
+logs returned by the manager are manager-owned; close the manager rather than
+closing an individual log. If an individual log is closed externally, the
+manager rejects further operations and must itself be closed.
 
 New topics are initialized in a private staging directory and made visible by
 a same-filesystem atomic directory move only after all partition logs and
@@ -35,6 +38,17 @@ topic-directory publication leaves an uncommitted staging directory that is
 discarded on next startup. A crash after publication leaves a committed topic
 that is recovered on restart. External programs that ignore the root lock can
 still modify storage, and no exactly-once messaging guarantee is provided.
+
+## Partition routing
+
+`PartitionRouter` returns a `TopicPartition`; resolve it with
+`TopicManager.getPartition(...)` to use the existing log API. It performs no
+network or storage I/O. A supplied explicit partition takes precedence over
+the key. Otherwise, non-null byte-array keys use 32-bit FNV-1a and
+`floorMod(hash, partitionCount)`; empty arrays are keys, while `null` selects
+round robin. The fixed hash algorithm makes key selection stable across JVM
+restarts while the topic's partition count is unchanged. Unkeyed routing keeps
+one atomic counter per accessed topic, not per key or message.
 
 ## Build and test
 

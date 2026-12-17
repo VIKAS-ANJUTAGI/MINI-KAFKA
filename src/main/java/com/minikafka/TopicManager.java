@@ -170,7 +170,13 @@ public final class TopicManager implements AutoCloseable {
         if (topicPartition.partitionId() >= state.metadata().partitionCount()) {
             throw new IllegalArgumentException("Unknown partition: " + topicPartition);
         }
-        return state.partitions().get(topicPartition.partitionId());
+        PartitionLog partition = state.partitions().get(topicPartition.partitionId());
+        if (!partition.isOpen()) {
+            lifecycle = Lifecycle.CLOSING;
+            throw new IllegalStateException(
+                    "Partition log was closed outside the topic manager: " + topicPartition);
+        }
+        return partition;
     }
 
     public synchronized PartitionLog getPartition(String topicName, int partitionId) {

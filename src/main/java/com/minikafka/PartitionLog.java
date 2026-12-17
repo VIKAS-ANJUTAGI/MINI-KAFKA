@@ -355,6 +355,15 @@ public final class PartitionLog implements AutoCloseable {
         }
     }
 
+    boolean isOpen() {
+        synchronized (lock) {
+            if (closing || closed || segments.isEmpty()) {
+                return false;
+            }
+            return segments.stream().allMatch(LogSegment::isOpen);
+        }
+    }
+
     public Path indexPath() {
         return indexPath;
     }

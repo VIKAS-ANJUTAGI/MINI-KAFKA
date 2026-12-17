@@ -263,4 +263,21 @@ class TopicManagerTest {
         assertThrows(IllegalStateException.class, () -> manager.createTopic("other", 1));
         assertThrows(IllegalStateException.class, () -> manager.getTopicMetadata("closed"));
     }
+
+    @Test
+    void externalPartitionCloseRequiresManagerShutdown() {
+        TopicManager manager = new TopicManager(directory);
+        manager.createTopic("external-close", 2);
+        manager.getPartition("external-close", 0).close();
+
+        assertThrows(IllegalStateException.class,
+                () -> manager.getPartition("external-close", 0));
+        assertThrows(IllegalStateException.class, manager::listTopics);
+        assertThrows(LogIOException.class, () -> new TopicManager(directory));
+
+        manager.close();
+        try (TopicManager recovered = new TopicManager(directory)) {
+            assertEquals(0, recovered.getPartition("external-close", 0).nextOffset());
+        }
+    }
 }
