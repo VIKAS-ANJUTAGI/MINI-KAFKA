@@ -54,18 +54,48 @@ one atomic counter per accessed topic, not per key or message.
 
 `BrokerService` owns `TopicManager` and `PartitionRouter` for one storage-root
 lifetime. Its API handles ping, topic creation, metadata lookup, and partition
-selection without exposing closable `PartitionLog` instances. Close the service
-after stopping its `TcpServer`; shutdown waits for active operations, rejects
-new ones, and can be retried if storage cleanup fails. `BrokerRequestHandler`
-adapts the existing protocol models and can be supplied to `TcpServer`.
+selection, produce, and fetch without exposing closable `PartitionLog`
+instances. Close the service after stopping its `TcpServer`; shutdown waits for
+active operations, rejects new ones, and can be retried if storage cleanup
+fails. `BrokerRequestHandler` adapts the existing protocol models and can be
+supplied to `TcpServer`.
 
-The handler supports PING, CREATE_TOPIC, and METADATA. An empty metadata topic
-list requests all topics; unknown or invalid requested names carry per-topic
-status codes. Replication factor 1 is accepted; 0 is invalid and values above
-1 are unsupported. Existing error codes are reused: duplicate and invalid
-topics use `INVALID_ARGUMENT`, unknown metadata topics use `UNKNOWN_TOPIC`,
-unsupported replication/PRODUCE/FETCH use `UNSUPPORTED_OPERATION`, and storage
-or lifecycle failures use `INTERNAL_ERROR`.
+`BrokerService.produce(topic, partition, payload, timestamp)` appends to an
+explicit partition. Its `produce(topic, key, payload, timestamp)` overload
+routes non-null byte-array keys deterministically and routes a null key by
+per-topic round robin. The protocol PRODUCE request has an explicit partition
+but no key field, so wire requests use explicit routing. Keys are used only for
+routing and are not persisted; the stored record contains its offset,
+timestamp, and payload. The payload must fit the existing storage record limit
+(1 MiB including the 40-byte storage header). A successful response acknowledges
+only an append whose data sync completed.
+
+An append with an unknown outcome is reported as `INTERNAL_ERROR`; the response
+includes the candidate offset when available. That record may or may not have
+committed. The broker does not retry it, and callers should close/reopen and
+inspect recovered data before retrying. This preserves `PartitionLog` fencing
+and does not provide exactly-once delivery.
+
+FETCH starts at the requested offset and returns only complete, consecutive
+records, up to 1,024 records. The existing opaque response `payload` now carries
+a big-endian batch: a 32-bit record count followed by each record's 64-bit
+offset, 64-bit timestamp, 32-bit payload length, and payload bytes. Empty
+results use an empty payload. `maxBytes` bounds this batch, while the handler
+also reserves room for the rest of the response within the existing frame
+limit. A request at or past end-of-log returns success with no records and
+preserves the requested offset as `nextOffset`. If the first record cannot fit
+the requested response limit, the handler returns `INVALID_ARGUMENT` rather
+than silently making no progress. Clients continue from the returned
+`nextOffset`.
+
+The handler supports PING, CREATE_TOPIC, METADATA, PRODUCE, and FETCH.
+An empty metadata topic list requests all topics; unknown or invalid requested
+names carry per-topic status codes. Replication factor 1 is accepted; 0 is
+invalid and values above 1 are unsupported. Existing error codes are reused:
+duplicate and invalid topics, invalid partitions, and invalid produce/fetch
+limits use `INVALID_ARGUMENT`; unknown topics use `UNKNOWN_TOPIC`; unsupported
+replication uses `UNSUPPORTED_OPERATION`; storage, lifecycle, and append
+failures use `INTERNAL_ERROR`.
 
 ## Build and test
 

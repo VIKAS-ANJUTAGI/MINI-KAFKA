@@ -1,7 +1,10 @@
 package com.minikafka.network;
 
 import com.minikafka.BrokerService;
+import com.minikafka.AppendException;
 import com.minikafka.LogIOException;
+import com.minikafka.LogRecord;
+import com.minikafka.ProduceResult;
 import com.minikafka.TopicAlreadyExistsException;
 import com.minikafka.TopicMetadata;
 import com.minikafka.UnknownTopicException;
@@ -9,9 +12,13 @@ import com.minikafka.protocol.CreateTopicRequest;
 import com.minikafka.protocol.CreateTopicResponse;
 import com.minikafka.protocol.ErrorCode;
 import com.minikafka.protocol.FetchResponse;
+import com.minikafka.protocol.FetchPayloadCodec;
+import com.minikafka.protocol.FetchRecord;
+import com.minikafka.protocol.FetchRequest;
 import com.minikafka.protocol.MetadataRequest;
 import com.minikafka.protocol.MetadataResponse;
 import com.minikafka.protocol.PingResponse;
+import com.minikafka.protocol.ProduceRequest;
 import com.minikafka.protocol.ProduceResponse;
 import com.minikafka.protocol.ProtocolConstants;
 import com.minikafka.protocol.ProtocolRequest;
@@ -19,6 +26,8 @@ import com.minikafka.protocol.ProtocolResponse;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.nio.charset.StandardCharsets;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -48,23 +57,29 @@ public final class BrokerRequestHandler implements RequestHandler {
                 case CREATE_TOPIC -> createTopic(request,
                         (CreateTopicRequest) request.body());
                 case METADATA -> metadata(request, (MetadataRequest) request.body());
-                case PRODUCE -> new ProtocolResponse(request.correlationId(),
-                        new ProduceResponse(ErrorCode.UNSUPPORTED_OPERATION, 0L));
-                case FETCH -> new ProtocolResponse(request.correlationId(),
-                        new FetchResponse(ErrorCode.UNSUPPORTED_OPERATION,
-                                "", 0, 0L, new byte[0]));
+                case PRODUCE -> produce(request, (ProduceRequest) request.body());
+                case FETCH -> fetch(request, (FetchRequest) request.body());
             };
+        } catch (AppendException e) {
+            long candidateOffset = e.outcome() == AppendException.Outcome.UNKNOWN
+                    ? e.offset() : 0L;
+            if (e.outcome() == AppendException.Outcome.UNKNOWN) {
+                LOGGER.log(Level.WARNING,
+                        "Produce outcome is unknown; partition recovery is required", e);
+            }
+            return new ProtocolResponse(request.correlationId(),
+                    new ProduceResponse(ErrorCode.INTERNAL_ERROR, candidateOffset));
         } catch (TopicAlreadyExistsException e) {
-            return ProtocolErrorResponses.forRequest(request, ErrorCode.INVALID_ARGUMENT);
+            return errorResponse(request, ErrorCode.INVALID_ARGUMENT);
         } catch (UnknownTopicException e) {
-            return ProtocolErrorResponses.forRequest(request, ErrorCode.UNKNOWN_TOPIC);
+            return errorResponse(request, ErrorCode.UNKNOWN_TOPIC);
         } catch (IllegalArgumentException e) {
-            return ProtocolErrorResponses.forRequest(request, ErrorCode.INVALID_ARGUMENT);
+            return errorResponse(request, ErrorCode.INVALID_ARGUMENT);
         } catch (LogIOException | IllegalStateException e) {
-            return ProtocolErrorResponses.forRequest(request, ErrorCode.INTERNAL_ERROR);
+            return errorResponse(request, ErrorCode.INTERNAL_ERROR);
         } catch (RuntimeException e) {
             LOGGER.log(Level.SEVERE, "Broker request failed", e);
-            return ProtocolErrorResponses.forRequest(request, ErrorCode.INTERNAL_ERROR);
+            return errorResponse(request, ErrorCode.INTERNAL_ERROR);
         }
     }
 
@@ -80,6 +95,60 @@ public final class BrokerRequestHandler implements RequestHandler {
         return new ProtocolResponse(request.correlationId(),
                 new CreateTopicResponse(ErrorCode.NONE, metadata.topicName(),
                         metadata.partitionCount()));
+    }
+
+    private ProtocolResponse produce(
+            ProtocolRequest request, ProduceRequest body) {
+        ProduceResult result = broker.produce(body.topic(), body.partition(),
+                body.payload(), body.timestamp());
+        return new ProtocolResponse(request.correlationId(),
+                new ProduceResponse(ErrorCode.NONE, result.offset()));
+    }
+
+    private ProtocolResponse fetch(ProtocolRequest request, FetchRequest body) {
+        TopicMetadata metadata = broker.getTopicMetadata(body.topic());
+        if (body.partition() >= metadata.partitionCount()) {
+            throw new IllegalArgumentException("Unknown partition");
+        }
+
+        int responseOverhead = Short.BYTES * 2
+                + metadata.topicName().getBytes(StandardCharsets.UTF_8).length
+                + Integer.BYTES + Long.BYTES + Integer.BYTES;
+        int maxPayloadBytes = Math.min(body.maxBytes(),
+                ProtocolConstants.MAX_BODY_SIZE - responseOverhead);
+        if (body.maxBytes() == 0) {
+            return fetchResponse(request, body, metadata.topicName(),
+                    body.offset(), new byte[0]);
+        }
+
+        List<FetchRecord> records = new ArrayList<>();
+        int batchBytes = 0;
+        long nextOffset = body.offset();
+        for (int count = 0; count < FetchPayloadCodec.MAX_RECORDS; count++) {
+            Optional<LogRecord> found =
+                    broker.fetchRecord(body.topic(), body.partition(), nextOffset);
+            if (found.isEmpty()) {
+                break;
+            }
+            LogRecord logRecord = found.orElseThrow();
+            FetchRecord record = new FetchRecord(logRecord.offset(),
+                    logRecord.timestamp(), logRecord.payload());
+            int recordBytes = FetchPayloadCodec.encodedRecordSize(record);
+            int candidateBytes = records.isEmpty()
+                    ? Integer.BYTES + recordBytes
+                    : batchBytes + recordBytes;
+            if (candidateBytes > maxPayloadBytes) {
+                if (records.isEmpty()) {
+                    return errorResponse(request, ErrorCode.INVALID_ARGUMENT);
+                }
+                break;
+            }
+            records.add(record);
+            batchBytes = candidateBytes;
+            nextOffset = Math.addExact(logRecord.offset(), 1L);
+        }
+        byte[] payload = FetchPayloadCodec.encode(records);
+        return fetchResponse(request, body, metadata.topicName(), nextOffset, payload);
     }
 
     private ProtocolResponse metadata(
@@ -108,6 +177,24 @@ public final class BrokerRequestHandler implements RequestHandler {
         }
         return new ProtocolResponse(request.correlationId(),
                 new MetadataResponse(ErrorCode.NONE, responseTopics));
+    }
+
+    private static ProtocolResponse fetchResponse(
+            ProtocolRequest request, FetchRequest body, String topic,
+            long nextOffset, byte[] payload) {
+        return new ProtocolResponse(request.correlationId(),
+                new FetchResponse(ErrorCode.NONE, topic, body.partition(),
+                        nextOffset, payload));
+    }
+
+    private static ProtocolResponse errorResponse(
+            ProtocolRequest request, ErrorCode errorCode) {
+        if (request.body() instanceof FetchRequest body) {
+            return new ProtocolResponse(request.correlationId(),
+                    new FetchResponse(errorCode, body.topic(), body.partition(),
+                            body.offset(), new byte[0]));
+        }
+        return ProtocolErrorResponses.forRequest(request, errorCode);
     }
 
     private static String responseTopicName(String topic) {

@@ -1,7 +1,9 @@
 package com.minikafka;
 
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Supplier;
@@ -48,6 +50,28 @@ public final class BrokerService implements AutoCloseable {
         return withRunning(() -> topics.getTopicMetadata(topicName));
     }
 
+    public ProduceResult produce(
+            String topicName, int partitionId, byte[] payload, long timestamp) {
+        return produce(payload, timestamp,
+                () -> router.route(topicName, null, partitionId));
+    }
+
+    public ProduceResult produce(
+            String topicName, byte[] key, byte[] payload, long timestamp) {
+        return produce(payload, timestamp,
+                () -> router.route(topicName, key));
+    }
+
+    public Optional<LogRecord> fetchRecord(
+            String topicName, int partitionId, long offset) {
+        return withRunning(() -> {
+            if (offset < 0) {
+                throw new IllegalArgumentException("offset must be non-negative");
+            }
+            return topics.getPartition(topicName, partitionId).read(offset);
+        });
+    }
+
     public TopicPartition route(String topicName, byte[] key) {
         return withRunning(() -> router.route(topicName, key));
     }
@@ -80,6 +104,26 @@ public final class BrokerService implements AutoCloseable {
         } finally {
             lifecycleLock.readLock().unlock();
         }
+    }
+
+    private ProduceResult produce(
+            byte[] payload, long timestamp, Supplier<TopicPartition> selectPartition) {
+        return withRunning(() -> {
+            if (payload == null) {
+                throw new IllegalArgumentException("payload must not be null");
+            }
+            if (payload.length > PartitionLog.DEFAULT_MAX_RECORD_SIZE
+                    - PartitionLog.RECORD_HEADER_SIZE) {
+                throw new IllegalArgumentException("payload exceeds storage record size limit");
+            }
+            if (timestamp < 0) {
+                throw new IllegalArgumentException("timestamp must be non-negative");
+            }
+            byte[] stablePayload = Arrays.copyOf(payload, payload.length);
+            TopicPartition partition = selectPartition.get();
+            long offset = topics.getPartition(partition).append(stablePayload, timestamp);
+            return new ProduceResult(partition, offset);
+        });
     }
 
     private void ensureRunning() {

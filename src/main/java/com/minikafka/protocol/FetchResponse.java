@@ -40,6 +40,9 @@ public final class FetchResponse implements ResponseBody {
     public int partition() { return partition; }
     public long nextOffset() { return nextOffset; }
     public byte[] payload() { return Arrays.copyOf(payload, payload.length); }
+    public java.util.List<FetchRecord> records() throws MalformedFrameException {
+        return FetchPayloadCodec.decode(payload);
+    }
     byte[] payloadView() { return payload; }
 
     @Override
